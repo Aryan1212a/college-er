@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-college}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-college}
+      POSTGRES_DB: ${POSTGRES_DB:-college_erp}
+    volumes:
+      - college_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-college} -d ${POSTGRES_DB:-college_erp}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: ./backend
+    environment:
+      APP_NAME: College ERP
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-college}:${POSTGRES_PASSWORD:-college}@db:5432/${POSTGRES_DB:-college_erp}
+      JWT_SECRET: ${JWT_SECRET:-local-only-secret-change-before-deployment}
+      COLLEGE_NAME: ${COLLEGE_NAME:-Demo College}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@college.edu}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-change-me-now}
+      SEED_DEMO_PASSWORD: ${SEED_DEMO_PASSWORD:-change-me-now}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost,http://127.0.0.1}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  college_postgres:
