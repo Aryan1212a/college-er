@@ -17,6 +17,9 @@ class User(Base):
     __table_args__ = (
         UniqueConstraint("college_id", "email", name="uq_user_college_email"),
         UniqueConstraint("college_id", "student_number", name="uq_user_college_student_number"),
+        UniqueConstraint("college_id", "erp_id", name="uq_user_college_erp_id"),
+        UniqueConstraint("college_id", "admission_number", name="uq_user_college_admission_number"),
+        UniqueConstraint("college_id", "roll_number", name="uq_user_college_roll_number"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -26,4 +29,7 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False)  # admin | registrar | faculty | student
     student_number: Mapped[str | None] = mapped_column(String(40))
+    erp_id: Mapped[str | None] = mapped_column(String(40))
+    admission_number: Mapped[str | None] = mapped_column(String(40))
+    roll_number: Mapped[str | None] = mapped_column(String(40))
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

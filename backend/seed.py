@@ -51,6 +51,9 @@ def seed() -> None:
                                 {"college_id": college.id, "email": "faculty@college.edu", "full_name": "Dr. Asha Rao", "password_hash": hash_password(settings.SEED_DEMO_PASSWORD), "role": "faculty"})
         student = one_or_create(User, {"college_id": college.id, "email": "student@college.edu"},
                                 {"college_id": college.id, "email": "student@college.edu", "full_name": "Aarav Sharma", "password_hash": hash_password(settings.SEED_DEMO_PASSWORD), "role": "student", "student_number": "DEMO-2026-001"})
+        student.erp_id = student.erp_id or "ERP2026-001"
+        student.admission_number = student.admission_number or "ADM-2026-001"
+        student.roll_number = student.roll_number or "CS-2026-001"
         registrar = one_or_create(User, {"college_id": college.id, "email": "registrar@college.edu"},
                                   {"college_id": college.id, "email": "registrar@college.edu", "full_name": "College Registrar", "password_hash": hash_password(settings.SEED_DEMO_PASSWORD), "role": "registrar"})
         one_or_create(ProgramEnrollment, {"college_id": college.id, "program_id": bscs.id, "student_id": student.id},

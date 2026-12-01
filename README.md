@@ -13,6 +13,7 @@ A new college-first ERP codebase. It has its own database, migration history, AP
 ```sh
 cp .env.example .env
 # Edit .env and set unique database and JWT secrets before exposing this service.
+# Set APP_ENV=production for deployment; production rejects placeholder secrets and database credentials.
 docker compose up --build -d
 docker compose exec api python seed.py
 ```
@@ -29,7 +30,7 @@ flutter pub get
 flutter run --dart-define=API_BASE_URL=http://10.0.2.2:8000
 ```
 
-Use `http://localhost:8000` on desktop, `http://10.0.2.2:8000` on the Android emulator, or an HTTPS API URL on iOS/production. For local web development, add the web origin to `CORS_ALLOWED_ORIGINS` in `.env`.
+Use `http://localhost:8000` on desktop, `http://10.0.2.2:8000` on the Android emulator, or an HTTPS API URL on iOS/production. Local browser origins on `localhost` or `127.0.0.1` are allowed on any port; add non-local origins to `CORS_ALLOWED_ORIGINS` in `.env`.
 
 ## College domain
 
@@ -39,10 +40,10 @@ Roles are `admin`, `registrar`, `faculty`, and `student`. Authentication is scop
 
 ## Current API surface
 
-- Identity: `POST /api/v1/auth/login`, `GET /api/v1/auth/me`, `GET/POST /api/v1/users`
+- Identity: `POST /api/v1/auth/login`, `GET /api/v1/auth/me`, `GET/POST /api/v1/users`, `PATCH /api/v1/users/{id}`
 - Catalog: `GET/POST /api/v1/departments`, `/programs`, `/terms`, `/courses`
-- Registration: `GET/POST /api/v1/offerings`, `POST /api/v1/program-enrollments` and `/api/v1/enrollments`, course session management
-- Academic records: faculty assessment, grade and attendance entry; student grades, invoices, offerings, and notices
+- Registration: `GET/POST /api/v1/offerings`, `GET/POST /api/v1/program-enrollments`, `GET/POST /api/v1/enrollments`, course session management
+- Academic records: faculty assessment, grade and attendance entry/review; faculty QR codes rotate every 5 seconds and expire after 8 seconds, and enrolled students can scan them to check in; student grades, invoices, offerings, and notices
 - Operational: create invoices and notices, `GET /api/v1/health`
 
-This is the initial foundation. Payment processing, admissions, transcripts, room conflict checking, and registrar workflows beyond catalog and enrollment are not implemented yet.
+Managers can export attendance, enrollment, grade, and invoice reports as CSV files. New class sessions are checked for overlapping rooms, faculty, and course offerings. Payment processing, admissions, and registrar workflows beyond catalog and enrollment are not implemented yet.

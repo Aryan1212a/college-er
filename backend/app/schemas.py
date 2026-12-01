@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -10,12 +10,24 @@ class LoginIn(BaseModel):
     password: str
 
 
+class PasswordChangeIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class AdminPasswordResetIn(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 class UserCreate(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=200)
-    password: str = Field(min_length=12, max_length=128)
+    password: str = Field(min_length=8, max_length=128)
     role: str = Field(pattern="^(registrar|faculty|student)$")
     student_number: str | None = Field(default=None, max_length=40)
+    erp_id: str | None = Field(default=None, max_length=40)
+    admission_number: str | None = Field(default=None, max_length=40)
+    roll_number: str | None = Field(default=None, max_length=40)
 
 
 class UserOut(BaseModel):
@@ -25,7 +37,28 @@ class UserOut(BaseModel):
     full_name: str
     role: str
     student_number: str | None
+    erp_id: str | None
+    admission_number: str | None
+    roll_number: str | None
+    active: bool
     model_config = ConfigDict(from_attributes=True)
+
+
+class CollegeOut(BaseModel):
+    id: int
+    name: str
+    code: str
+    model_config = ConfigDict(from_attributes=True)
+
+
+class UserUpdate(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=200)
+    email: EmailStr | None = None
+    student_number: str | None = Field(default=None, max_length=40)
+    erp_id: str | None = Field(default=None, max_length=40)
+    admission_number: str | None = Field(default=None, max_length=40)
+    roll_number: str | None = Field(default=None, max_length=40)
+    active: bool | None = None
 
 
 class TokenOut(BaseModel):
@@ -105,10 +138,14 @@ class CourseOut(CourseIn):
 class OfferingIn(BaseModel):
     course_id: int
     term_id: int
-    faculty_id: int | None = None
+    faculty_id: int
     section: str = Field(default="A", min_length=1, max_length=20)
     room: str | None = Field(default=None, max_length=60)
     capacity: int = Field(default=40, ge=1, le=1000)
+
+
+class FacultyAssignmentIn(BaseModel):
+    faculty_id: int | None
 
 
 class OfferingOut(BaseModel):
@@ -178,6 +215,36 @@ class AttendanceIn(BaseModel):
     enrollment_id: int
     attended_on: date
     status: str = Field(pattern="^(present|absent|excused)$")
+
+
+class AttendanceMarkIn(BaseModel):
+    enrollment_id: int
+    status: str = Field(pattern="^(present|absent|excused)$")
+
+
+class AttendanceBatchIn(BaseModel):
+    attended_on: date
+    marks: list[AttendanceMarkIn] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def enrollment_ids_are_unique(self):
+        ids = [mark.enrollment_id for mark in self.marks]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Each enrollment can appear only once")
+        return self
+
+
+class AttendanceQrCreateIn(BaseModel):
+    attended_on: date
+
+
+class AttendanceCheckInIn(BaseModel):
+    token: str = Field(min_length=1, max_length=4096)
+
+
+class AttendanceQrOut(BaseModel):
+    token: str
+    expires_at: datetime
 
 
 class InvoiceIn(BaseModel):

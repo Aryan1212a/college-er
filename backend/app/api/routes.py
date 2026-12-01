@@ -1,23 +1,32 @@
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+import csv
+import io
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_college_record, require_roles
-from app.core.security import create_access_token, verify_password
+from app.core.config import settings
 from app.core.passwords import hash_password
+from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import (
     AcademicTerm, Assessment, Attendance, College, Course, CourseOffering, Department,
     CourseSession, Enrollment, FeeInvoice, Grade, Notice, Program, ProgramEnrollment, User,
 )
 from app.schemas import (
-    AssessmentIn, AttendanceIn, CourseIn, CourseOut, DepartmentIn, DepartmentOut,
+    AssessmentIn, AttendanceBatchIn, AttendanceIn, CourseIn, CourseOut, DepartmentIn, DepartmentOut,
     EnrollmentIn, EnrollmentOut, GradeIn, GradeOut, LoginIn, OfferingIn,
     OfferingOut, ProgramIn, ProgramOut, SessionIn, SessionOut, TermIn, TermOut,
-    TokenOut, UserCreate, UserOut, InvoiceIn, NoticeIn, ProgramEnrollmentIn, ProgramEnrollmentOut,
+    TokenOut, UserCreate, UserOut, UserUpdate, InvoiceIn, NoticeIn, ProgramEnrollmentIn, ProgramEnrollmentOut,
+    PasswordChangeIn, AdminPasswordResetIn,
+    AttendanceQrCreateIn, AttendanceCheckInIn, AttendanceQrOut,
+    CollegeOut,
+    FacultyAssignmentIn,
 )
 
 router = APIRouter(prefix="/api/v1")
@@ -37,6 +46,18 @@ def me(user: User = Depends(get_current_user)):
     return user
 
 
+@router.post("/auth/change-password", status_code=204)
+def change_password(
+    data: PasswordChangeIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(data.current_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    user.password_hash = hash_password(data.new_password)
+    db.commit()
+
+
 @router.get("/users", response_model=list[UserOut])
 def list_users(user: User = manager, db: Session = Depends(get_db)):
     return db.scalars(select(User).where(User.college_id == user.college_id).order_by(User.full_name)).all()
@@ -48,12 +69,67 @@ def create_user(data: UserCreate, user: User = manager, db: Session = Depends(ge
         raise HTTPException(status_code=422, detail="Student number is required for students")
     return _create(db, User(college_id=user.college_id, email=data.email, full_name=data.full_name,
                             password_hash=hash_password(data.password), role=data.role,
-                            student_number=data.student_number))
+                            student_number=data.student_number, erp_id=data.erp_id,
+                            admission_number=data.admission_number, roll_number=data.roll_number))
+
+
+@router.patch("/users/{user_id}", response_model=UserOut)
+def update_user(user_id: int, data: UserUpdate, user: User = manager, db: Session = Depends(get_db)):
+    if not data.model_fields_set:
+        raise HTTPException(status_code=422, detail="At least one field is required")
+    values = data.model_dump(exclude_unset=True)
+    if any(values.get(field) is None for field in ("full_name", "email", "active") if field in values):
+        raise HTTPException(status_code=422, detail="Name, email, and active status cannot be empty")
+
+    target = require_college_record(db.get(User, user_id), user)
+    if target.id == user.id and values.get("active") is False:
+        raise HTTPException(status_code=422, detail="You cannot deactivate your own account")
+    if target.role == "student" and values.get("student_number", target.student_number) is None:
+        raise HTTPException(status_code=422, detail="Student number is required for students")
+    if target.role == "admin" and values.get("active") is False and target.active:
+        active_admins = db.scalar(
+            select(func.count(User.id)).where(
+                User.college_id == user.college_id,
+                User.role == "admin",
+                User.active.is_(True),
+            )
+        )
+        if active_admins <= 1:
+            raise HTTPException(status_code=409, detail="The college must have an active administrator")
+
+    for field, value in values.items():
+        setattr(target, field, value)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A user with these values already exists") from None
+    db.refresh(target)
+    return target
+
+
+@router.post("/users/{user_id}/password", status_code=204)
+def admin_reset_password(
+    user_id: int,
+    data: AdminPasswordResetIn,
+    user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    target = require_college_record(db.get(User, user_id), user)
+    if target.id == user.id:
+        raise HTTPException(status_code=422, detail="Use your profile to change your own password")
+    target.password_hash = hash_password(data.new_password)
+    db.commit()
 
 
 @router.get("/departments", response_model=list[DepartmentOut])
 def list_departments(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return db.scalars(select(Department).where(Department.college_id == user.college_id).order_by(Department.name)).all()
+
+
+@router.get("/colleges", response_model=list[CollegeOut])
+def list_colleges(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return db.scalars(select(College).where(College.id == user.college_id)).all()
 
 
 @router.post("/departments", response_model=DepartmentOut, status_code=201)
@@ -83,6 +159,11 @@ def enroll_program(data: ProgramEnrollmentIn, user: User = manager, db: Session 
     student = require_college_record(db.get(User, data.student_id), user)
     if student.role != "student":
         raise HTTPException(status_code=422, detail="Program enrollment requires a student account")
+    if db.scalar(select(ProgramEnrollment.id).where(
+        ProgramEnrollment.program_id == program.id,
+        ProgramEnrollment.student_id == student.id,
+    )) is not None:
+        raise HTTPException(status_code=409, detail="Student is already assigned to this program")
     return _create(db, ProgramEnrollment(college_id=user.college_id, **data.model_dump()))
 
 
@@ -127,12 +208,33 @@ def list_offerings(user: User = Depends(get_current_user), db: Session = Depends
 def create_offering(data: OfferingIn, user: User = manager, db: Session = Depends(get_db)):
     require_college_record(db.get(Course, data.course_id), user)
     require_college_record(db.get(AcademicTerm, data.term_id), user)
-    if data.faculty_id is not None:
-        faculty = require_college_record(db.get(User, data.faculty_id), user)
-        if faculty.role != "faculty":
-            raise HTTPException(status_code=422, detail="Assigned user must have the faculty role")
+    faculty = require_college_record(db.get(User, data.faculty_id), user)
+    if faculty.role != "faculty" or not faculty.active:
+        raise HTTPException(status_code=422, detail="Assigned user must be an active faculty member")
     offering = _create(db, CourseOffering(college_id=user.college_id, **data.model_dump()))
     return _offering_out(offering, db.get(Course, offering.course_id), db.get(AcademicTerm, offering.term_id))
+
+
+@router.patch("/offerings/{offering_id}/faculty", response_model=OfferingOut)
+def assign_offering_faculty(
+    offering_id: int,
+    data: FacultyAssignmentIn,
+    user: User = manager,
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if data.faculty_id is not None:
+        faculty = require_college_record(db.get(User, data.faculty_id), user)
+        if faculty.role != "faculty" or not faculty.active:
+            raise HTTPException(status_code=422, detail="Assigned user must be an active faculty member")
+    offering.faculty_id = data.faculty_id
+    db.commit()
+    db.refresh(offering)
+    return _offering_out(
+        offering,
+        db.get(Course, offering.course_id),
+        db.get(AcademicTerm, offering.term_id),
+    )
 
 
 @router.post("/enrollments", response_model=EnrollmentOut, status_code=201)
@@ -143,10 +245,24 @@ def enroll_student(data: EnrollmentIn, user: User = manager, db: Session = Depen
     student = require_college_record(db.get(User, data.student_id), user)
     if student.role != "student":
         raise HTTPException(status_code=422, detail="Enrollment requires a student account")
+    if db.scalar(select(Enrollment.id).where(
+        Enrollment.offering_id == offering.id,
+        Enrollment.student_id == student.id,
+    )) is not None:
+        raise HTTPException(status_code=409, detail="Student is already enrolled in this course offering")
     current = db.query(Enrollment).filter_by(offering_id=offering.id, status="enrolled").count()
     if current >= offering.capacity:
         raise HTTPException(status_code=409, detail="Course offering is full")
     return _create(db, Enrollment(college_id=user.college_id, **data.model_dump()))
+
+
+@router.get("/enrollments", response_model=list[EnrollmentOut])
+def list_enrollments(user: User = manager, db: Session = Depends(get_db)):
+    return db.scalars(
+        select(Enrollment)
+        .where(Enrollment.college_id == user.college_id)
+        .order_by(Enrollment.id.desc())
+    ).all()
 
 
 @router.get("/offerings/{offering_id}/sessions", response_model=list[SessionOut])
@@ -154,7 +270,11 @@ def list_sessions(offering_id: int, user: User = Depends(get_current_user), db: 
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
     if user.role == "faculty" and offering.faculty_id != user.id:
         raise HTTPException(status_code=403, detail="Offering is not assigned to you")
-    if user.role == "student" and db.scalar(select(Enrollment.id).where(Enrollment.offering_id == offering.id, Enrollment.student_id == user.id)) is None:
+    if user.role == "student" and db.scalar(select(Enrollment.id).where(
+        Enrollment.offering_id == offering.id,
+        Enrollment.student_id == user.id,
+        Enrollment.status == "enrolled",
+    )) is None:
         raise HTTPException(status_code=403, detail="You are not enrolled in this offering")
     return db.scalars(select(CourseSession).where(CourseSession.offering_id == offering.id).order_by(CourseSession.weekday, CourseSession.starts_at)).all()
 
@@ -177,18 +297,133 @@ def list_offering_enrollments(offering_id: int, user: User = Depends(get_current
 @router.post("/offerings/{offering_id}/sessions", response_model=SessionOut, status_code=201)
 def create_session(offering_id: int, data: SessionIn, user: User = manager, db: Session = Depends(get_db)):
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    existing_sessions = db.execute(select(CourseSession, CourseOffering).join(
+        CourseOffering, CourseSession.offering_id == CourseOffering.id,
+    ).where(CourseSession.college_id == user.college_id,
+            CourseSession.weekday == data.weekday,
+            CourseSession.starts_at < data.ends_at,
+            CourseSession.ends_at > data.starts_at)).all()
+    requested_room = data.room or offering.room
+    for existing, existing_offering in existing_sessions:
+        if existing.offering_id == offering.id:
+            reason = "This course offering already has a class at this time"
+        elif requested_room and (existing.room or existing_offering.room) == requested_room:
+            reason = "This room already has a class at this time"
+        elif offering.faculty_id and existing_offering.faculty_id == offering.faculty_id:
+            reason = "This faculty member already has a class at this time"
+        else:
+            continue
+        raise HTTPException(status_code=409, detail=reason)
     return _create(db, CourseSession(college_id=user.college_id, offering_id=offering.id, **data.model_dump()))
 
 
-@router.get("/me/grades", response_model=list[GradeOut])
+@router.get("/reports/{report_type}.csv")
+def export_report(report_type: Literal["attendance", "enrollments", "grades", "invoices"],
+                  user: User = manager, db: Session = Depends(get_db)):
+    if report_type == "attendance":
+        headers = ["date", "student_number", "student", "course_code", "course_title", "section", "status"]
+        rows = db.execute(select(Attendance.attended_on, User.student_number, User.full_name,
+                                 Course.code, Course.title, CourseOffering.section, Attendance.status)
+            .join(Enrollment, Attendance.enrollment_id == Enrollment.id)
+            .join(User, Enrollment.student_id == User.id)
+            .join(CourseOffering, Enrollment.offering_id == CourseOffering.id)
+            .join(Course, CourseOffering.course_id == Course.id)
+            .where(Attendance.college_id == user.college_id)).all()
+    elif report_type == "enrollments":
+        headers = ["student_number", "student", "course_code", "course_title", "term", "section", "status"]
+        rows = db.execute(select(User.student_number, User.full_name, Course.code, Course.title,
+                                 AcademicTerm.name, CourseOffering.section, Enrollment.status)
+            .join(Enrollment, Enrollment.student_id == User.id)
+            .join(CourseOffering, Enrollment.offering_id == CourseOffering.id)
+            .join(Course, CourseOffering.course_id == Course.id)
+            .join(AcademicTerm, CourseOffering.term_id == AcademicTerm.id)
+            .where(Enrollment.college_id == user.college_id)).all()
+    elif report_type == "grades":
+        headers = ["student_number", "student", "course_code", "term", "assessment", "score", "max_score", "due_on"]
+        rows = db.execute(select(User.student_number, User.full_name, Course.code, AcademicTerm.name,
+                                 Assessment.title, Grade.score, Assessment.max_score, Assessment.due_on)
+            .join(Enrollment, Grade.enrollment_id == Enrollment.id)
+            .join(User, Enrollment.student_id == User.id)
+            .join(Assessment, Grade.assessment_id == Assessment.id)
+            .join(CourseOffering, Assessment.offering_id == CourseOffering.id)
+            .join(Course, CourseOffering.course_id == Course.id)
+            .join(AcademicTerm, CourseOffering.term_id == AcademicTerm.id)
+            .where(Grade.college_id == user.college_id)).all()
+    else:
+        headers = ["student_number", "student", "email", "term", "description", "amount", "due_on", "status"]
+        rows = db.execute(select(User.student_number, User.full_name, User.email, AcademicTerm.name,
+                                 FeeInvoice.description, FeeInvoice.amount, FeeInvoice.due_on, FeeInvoice.status)
+            .join(User, FeeInvoice.student_id == User.id)
+            .join(AcademicTerm, FeeInvoice.term_id == AcademicTerm.id)
+            .where(FeeInvoice.college_id == user.college_id)).all()
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([("'" + str(value) if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")) else value)
+                         for value in row])
+    return Response("\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="{report_type}.csv"'})
+
+
+@router.get("/me/grades")
 def my_grades(user: User = Depends(require_roles("student")), db: Session = Depends(get_db)):
-    return db.scalars(select(Grade).join(Enrollment).where(Enrollment.student_id == user.id, Grade.college_id == user.college_id)).all()
+    rows = db.execute(select(Grade, Assessment, Course).join(
+        Enrollment, Grade.enrollment_id == Enrollment.id,
+    ).join(Assessment, Grade.assessment_id == Assessment.id).join(
+        CourseOffering, Assessment.offering_id == CourseOffering.id,
+    ).join(Course, CourseOffering.course_id == Course.id).where(
+        Enrollment.student_id == user.id, Grade.college_id == user.college_id,
+    ).order_by(Assessment.due_on.desc().nullslast(), Assessment.id.desc())).all()
+    return [{"assessment_id": grade.assessment_id, "assessment_title": assessment.title,
+             "course_code": course.code, "course_title": course.title,
+             "score": grade.score, "max_score": assessment.max_score,
+             "due_on": assessment.due_on}
+            for grade, assessment, course in rows]
+
+
+@router.get("/me/transcript")
+def my_transcript(user: User = Depends(require_roles("student")), db: Session = Depends(get_db)):
+    rows = db.execute(select(Enrollment, Course, AcademicTerm, Assessment, Grade).join(
+        CourseOffering, Enrollment.offering_id == CourseOffering.id,
+    ).join(Course, CourseOffering.course_id == Course.id).join(
+        AcademicTerm, CourseOffering.term_id == AcademicTerm.id,
+    ).outerjoin(Assessment, Assessment.offering_id == CourseOffering.id).outerjoin(
+        Grade, (Grade.assessment_id == Assessment.id) & (Grade.enrollment_id == Enrollment.id),
+    ).where(Enrollment.student_id == user.id, Enrollment.college_id == user.college_id)
+        .order_by(AcademicTerm.starts_on.desc(), Course.code, Assessment.id)).all()
+    courses = {}
+    for enrollment, course, term, assessment, grade in rows:
+        record = courses.setdefault(enrollment.id, {
+            "enrollment_id": enrollment.id, "course_code": course.code,
+            "course_title": course.title, "credits": course.credits,
+            "term_name": term.name, "enrollment_status": enrollment.status,
+            "earned": 0, "possible": 0, "percentage": None, "assessments": [],
+        })
+        if assessment is not None and grade is not None:
+            record["earned"] += grade.score
+            record["possible"] += assessment.max_score
+            record["assessments"].append({
+                "title": assessment.title, "score": grade.score,
+                "max_score": assessment.max_score, "due_on": assessment.due_on,
+            })
+    for record in courses.values():
+        if record["possible"]:
+            record["percentage"] = round(float(record["earned"] * 100 / record["possible"]), 2)
+    return list(courses.values())
 
 
 @router.get("/me/attendance")
 def my_attendance(user: User = Depends(require_roles("student")), db: Session = Depends(get_db)):
-    rows = db.scalars(select(Attendance).join(Enrollment).where(Enrollment.student_id == user.id, Attendance.college_id == user.college_id).order_by(Attendance.attended_on.desc())).all()
-    return [{"id": row.id, "enrollment_id": row.enrollment_id, "attended_on": row.attended_on, "status": row.status} for row in rows]
+    rows = db.execute(select(Attendance, Course, CourseOffering.section).join(
+        Enrollment, Attendance.enrollment_id == Enrollment.id,
+    ).join(CourseOffering, Enrollment.offering_id == CourseOffering.id).join(
+        Course, CourseOffering.course_id == Course.id,
+    ).where(Enrollment.student_id == user.id, Attendance.college_id == user.college_id)
+        .order_by(Attendance.attended_on.desc())).all()
+    return [{"id": row.id, "enrollment_id": row.enrollment_id, "attended_on": row.attended_on,
+             "status": row.status, "course_code": course.code, "course_title": course.title,
+             "section": section} for row, course, section in rows]
 
 
 @router.get("/me/programs")
@@ -223,6 +458,27 @@ def my_invoices(user: User = Depends(require_roles("student")), db: Session = De
     return [{"id": row.id, "term_id": row.term_id, "description": row.description, "amount": row.amount, "due_on": row.due_on, "status": row.status} for row in rows]
 
 
+@router.get("/invoices")
+def list_invoices(user: User = manager, db: Session = Depends(get_db)):
+    rows = db.execute(select(FeeInvoice, User, AcademicTerm).join(
+        User, FeeInvoice.student_id == User.id,
+    ).join(AcademicTerm, FeeInvoice.term_id == AcademicTerm.id).where(
+        FeeInvoice.college_id == user.college_id,
+        User.college_id == user.college_id,
+        AcademicTerm.college_id == user.college_id,
+    ).order_by(FeeInvoice.due_on, FeeInvoice.id)).all()
+    return [{
+        "id": invoice.id,
+        "student_name": student.full_name,
+        "student_email": student.email,
+        "term_name": term.name,
+        "description": invoice.description,
+        "amount": invoice.amount,
+        "due_on": invoice.due_on,
+        "status": invoice.status,
+    } for invoice, student, term in rows]
+
+
 @router.post("/invoices", status_code=201)
 def create_invoice(data: InvoiceIn, user: User = manager, db: Session = Depends(get_db)):
     student = require_college_record(db.get(User, data.student_id), user)
@@ -250,6 +506,58 @@ def create_assessment(offering_id: int, data: AssessmentIn, user: User = Depends
     return _create(db, Assessment(college_id=user.college_id, offering_id=offering_id, **data.model_dump()))
 
 
+@router.get("/offerings/{offering_id}/assessments")
+def list_assessments(offering_id: int, user: User = Depends(require_roles("faculty")), db: Session = Depends(get_db)):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    return db.scalars(select(Assessment).where(
+        Assessment.college_id == user.college_id, Assessment.offering_id == offering.id,
+    ).order_by(Assessment.id)).all()
+
+
+@router.get("/offerings/{offering_id}/attendance")
+def list_offering_attendance(
+    offering_id: int,
+    attended_on: date,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    rows = db.execute(
+        select(Attendance.enrollment_id, Attendance.status).join(
+            Enrollment, Attendance.enrollment_id == Enrollment.id,
+        ).where(
+            Attendance.college_id == user.college_id,
+            Attendance.attended_on == attended_on,
+            Enrollment.offering_id == offering.id,
+            Enrollment.status == "enrolled",
+        ).order_by(Attendance.enrollment_id)
+    ).all()
+    return [
+        {"enrollment_id": enrollment_id, "status": status}
+        for enrollment_id, status in rows
+    ]
+
+
+@router.get("/assessments/{assessment_id}/grades", response_model=list[GradeOut])
+def list_assessment_grades(
+    assessment_id: int,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    assessment = require_college_record(db.get(Assessment, assessment_id), user)
+    offering = require_college_record(db.get(CourseOffering, assessment.offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    return db.scalars(select(Grade).where(
+        Grade.college_id == user.college_id,
+        Grade.assessment_id == assessment.id,
+    ).order_by(Grade.enrollment_id)).all()
+
+
 @router.post("/assessments/{assessment_id}/grades", response_model=GradeOut, status_code=201)
 def record_grade(assessment_id: int, data: GradeIn, user: User = Depends(require_roles("faculty")), db: Session = Depends(get_db)):
     assessment = require_college_record(db.get(Assessment, assessment_id), user)
@@ -263,6 +571,14 @@ def record_grade(assessment_id: int, data: GradeIn, user: User = Depends(require
         raise HTTPException(status_code=422, detail="Student is not actively enrolled in this offering")
     if enrollment.offering_id != offering.id:
         raise HTTPException(status_code=422, detail="Enrollment is not in this offering")
+    grade = db.scalar(select(Grade).where(
+        Grade.assessment_id == assessment_id, Grade.enrollment_id == enrollment.id,
+    ))
+    if grade is not None:
+        grade.score = data.score
+        db.commit()
+        db.refresh(grade)
+        return grade
     return _create(db, Grade(college_id=user.college_id, assessment_id=assessment_id, **data.model_dump()))
 
 
@@ -276,7 +592,157 @@ def record_attendance(offering_id: int, data: AttendanceIn, user: User = Depends
         raise HTTPException(status_code=422, detail="Student is not actively enrolled in this offering")
     if enrollment.offering_id != offering.id:
         raise HTTPException(status_code=422, detail="Enrollment is not in this offering")
+    attendance = db.scalar(select(Attendance).where(
+        Attendance.enrollment_id == enrollment.id, Attendance.attended_on == data.attended_on,
+    ))
+    if attendance is not None:
+        attendance.status = data.status
+        db.commit()
+        db.refresh(attendance)
+        return attendance
     return _create(db, Attendance(college_id=user.college_id, **data.model_dump()))
+
+
+@router.post("/offerings/{offering_id}/attendance/qr", response_model=AttendanceQrOut)
+def create_attendance_qr(
+    offering_id: int,
+    data: AttendanceQrCreateIn,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    expires_at = datetime.now(UTC) + timedelta(seconds=8)
+    token = jwt.encode(
+        {
+            "type": "attendance_qr",
+            "offering_id": offering.id,
+            "college_id": user.college_id,
+            "attended_on": data.attended_on.isoformat(),
+            "exp": expires_at,
+        },
+        settings.JWT_SECRET,
+        algorithm="HS256",
+    )
+    return {"token": token, "expires_at": expires_at}
+
+
+@router.post("/attendance/check-in")
+def check_in_with_attendance_qr(
+    data: AttendanceCheckInIn,
+    user: User = Depends(require_roles("student")),
+    db: Session = Depends(get_db),
+):
+    try:
+        claims = jwt.decode(data.token, settings.JWT_SECRET, algorithms=["HS256"])
+        offering_id = int(claims["offering_id"])
+        attended_on = date.fromisoformat(claims["attended_on"])
+        if claims.get("type") != "attendance_qr" or claims.get("college_id") != user.college_id:
+            raise ValueError
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="QR code is invalid or expired") from None
+
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    enrollment = db.scalar(select(Enrollment).where(
+        Enrollment.college_id == user.college_id,
+        Enrollment.offering_id == offering.id,
+        Enrollment.student_id == user.id,
+        Enrollment.status == "enrolled",
+    ))
+    if enrollment is None:
+        raise HTTPException(status_code=403, detail="You are not actively enrolled in this offering")
+
+    attendance = db.scalar(select(Attendance).where(
+        Attendance.college_id == user.college_id,
+        Attendance.enrollment_id == enrollment.id,
+        Attendance.attended_on == attended_on,
+    ))
+    if attendance is not None:
+        if attendance.status != "present":
+            raise HTTPException(status_code=409, detail="Attendance is already recorded; contact your faculty member")
+        return {"attended_on": attendance.attended_on, "status": attendance.status}
+
+    attendance = Attendance(
+        college_id=user.college_id,
+        enrollment_id=enrollment.id,
+        attended_on=attended_on,
+        status="present",
+    )
+    db.add(attendance)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        attendance = db.scalar(select(Attendance).where(
+            Attendance.college_id == user.college_id,
+            Attendance.enrollment_id == enrollment.id,
+            Attendance.attended_on == attended_on,
+        ))
+        if attendance is None or attendance.status != "present":
+            raise HTTPException(status_code=409, detail="Attendance was recorded concurrently; contact your faculty member") from None
+    else:
+        db.refresh(attendance)
+    return {"attended_on": attendance.attended_on, "status": attendance.status}
+
+
+@router.post("/offerings/{offering_id}/attendance/batch")
+def record_attendance_batch(
+    offering_id: int,
+    data: AttendanceBatchIn,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+
+    enrollment_ids = [mark.enrollment_id for mark in data.marks]
+    enrollments = db.scalars(select(Enrollment).where(
+        Enrollment.id.in_(enrollment_ids),
+        Enrollment.college_id == user.college_id,
+        Enrollment.offering_id == offering.id,
+        Enrollment.status == "enrolled",
+    )).all()
+    if len(enrollments) != len(enrollment_ids):
+        raise HTTPException(status_code=422, detail="Every mark must belong to an active enrollment in this offering")
+
+    existing = {
+        row.enrollment_id: row
+        for row in db.scalars(select(Attendance).where(
+            Attendance.college_id == user.college_id,
+            Attendance.attended_on == data.attended_on,
+            Attendance.enrollment_id.in_(enrollment_ids),
+        )).all()
+    }
+    for mark in data.marks:
+        row = existing.get(mark.enrollment_id)
+        if row is None:
+            row = Attendance(
+                college_id=user.college_id,
+                enrollment_id=mark.enrollment_id,
+                attended_on=data.attended_on,
+                status=mark.status,
+            )
+            db.add(row)
+            existing[mark.enrollment_id] = row
+        else:
+            row.status = mark.status
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Attendance changed concurrently; reload and retry") from None
+    saved = []
+    for enrollment_id in enrollment_ids:
+        row = existing[enrollment_id]
+        db.refresh(row)
+        saved.append({
+            "enrollment_id": row.enrollment_id,
+            "attended_on": row.attended_on,
+            "status": row.status,
+        })
+    return saved
 
 
 @router.get("/health")
