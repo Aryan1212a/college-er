@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import jwt
 
@@ -19,7 +19,22 @@ def login(client, email):
     return response.json()["access_token"]
 
 
-def test_student_checks_in_with_faculty_qr_and_repeat_is_idempotent(client, records):
+def schedule_monday(records, test_database):
+    from app.models import CourseSession
+
+    with test_database() as db:
+        db.add(CourseSession(
+            college_id=records["college_a"].id,
+            offering_id=records["offering_a"].id,
+            weekday=1,
+            starts_at=time(9),
+            ends_at=time(10),
+        ))
+        db.commit()
+
+
+def test_student_checks_in_with_faculty_qr_and_repeat_is_idempotent(client, records, test_database):
+    schedule_monday(records, test_database)
     qr = client.post(
         f"/api/v1/offerings/{records['offering_a'].id}/attendance/qr",
         headers=auth(login(client, "faculty@a.example")),
@@ -43,6 +58,8 @@ def test_qr_check_in_rejects_unenrolled_student(client, records, test_database):
     from app.models import User
 
     with test_database() as db:
+        from app.models import CourseSession
+
         student = User(
             college_id=records["college_a"].id,
             email="unenrolled@a.example",
@@ -51,7 +68,13 @@ def test_qr_check_in_rejects_unenrolled_student(client, records, test_database):
             role="student",
             student_number="A-002",
         )
-        db.add(student)
+        db.add_all([student, CourseSession(
+            college_id=records["college_a"].id,
+            offering_id=records["offering_a"].id,
+            weekday=1,
+            starts_at=time(9),
+            ends_at=time(10),
+        )])
         db.commit()
 
     qr = client.post(
@@ -87,3 +110,13 @@ def test_qr_check_in_rejects_expired_token(client, records):
     )
 
     assert response.status_code == 400
+
+
+def test_faculty_cannot_create_qr_for_unscheduled_date(client, records):
+    response = client.post(
+        f"/api/v1/offerings/{records['offering_a'].id}/attendance/qr",
+        headers=auth(login(client, "faculty@a.example")),
+        json={"attended_on": "2026-11-24"},
+    )
+
+    assert response.status_code == 422

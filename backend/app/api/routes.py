@@ -1,21 +1,31 @@
 from datetime import UTC, date, datetime, timedelta
 import csv
 import io
+import logging
 from typing import Literal
+from pathlib import PurePosixPath
+from urllib.parse import quote
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
+from openai import OpenAIError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require_college_record, require_roles
 from app.core.config import settings
+from app.core.learning_tools import (
+    LearningOutputError,
+    MaterialTextError,
+    extract_material_text,
+    generate_learning_content,
+)
 from app.core.passwords import hash_password
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import (
-    AcademicTerm, Assessment, Attendance, College, Course, CourseOffering, Department,
+    AcademicTerm, Assessment, Attendance, College, Course, CourseMaterial, CourseOffering, Department,
     CourseSession, Enrollment, FeeInvoice, Grade, Notice, Program, ProgramEnrollment, User,
 )
 from app.schemas import (
@@ -25,12 +35,23 @@ from app.schemas import (
     TokenOut, UserCreate, UserOut, UserUpdate, InvoiceIn, NoticeIn, ProgramEnrollmentIn, ProgramEnrollmentOut,
     PasswordChangeIn, AdminPasswordResetIn,
     AttendanceQrCreateIn, AttendanceCheckInIn, AttendanceQrOut,
+    LearningToolIn,
     CollegeOut,
     FacultyAssignmentIn,
 )
 
 router = APIRouter(prefix="/api/v1")
+logger = logging.getLogger(__name__)
 manager = Depends(require_roles("admin", "registrar"))
+_MATERIAL_MAX_BYTES = 20 * 1024 * 1024
+_MATERIAL_TYPES = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
 
 
 @router.post("/auth/login", response_model=TokenOut)
@@ -516,6 +537,120 @@ def list_assessments(offering_id: int, user: User = Depends(require_roles("facul
     ).order_by(Assessment.id)).all()
 
 
+@router.post("/offerings/{offering_id}/materials", status_code=201)
+async def upload_course_material(
+    offering_id: int,
+    title: str = Form(min_length=2, max_length=200),
+    description: str | None = Form(default=None, max_length=5000),
+    file: UploadFile = File(),
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    filename = PurePosixPath((file.filename or "").replace("\\", "/")).name
+    extension = PurePosixPath(filename).suffix.lower()
+    if not filename or len(filename) > 255 or extension not in _MATERIAL_TYPES:
+        raise HTTPException(status_code=422, detail="Upload a PDF, text, Word, or PowerPoint file")
+    content = await file.read(_MATERIAL_MAX_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=422, detail="The file is empty")
+    if len(content) > _MATERIAL_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Files must be 20 MB or smaller")
+    clean_title = title.strip()
+    if len(clean_title) < 2:
+        raise HTTPException(status_code=422, detail="Title must be at least 2 characters")
+    material = CourseMaterial(
+        college_id=user.college_id,
+        offering_id=offering.id,
+        uploaded_by=user.id,
+        title=clean_title,
+        description=description.strip() if description and description.strip() else None,
+        filename=filename,
+        content_type=_MATERIAL_TYPES[extension],
+        size_bytes=len(content),
+        content=content,
+    )
+    _create(db, material)
+    return _material_out(material)
+
+
+@router.get("/offerings/{offering_id}/materials")
+def list_course_materials(
+    offering_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    _require_material_access(db, offering, user)
+    return [
+        _material_out(material)
+        for material in db.scalars(select(CourseMaterial).where(
+            CourseMaterial.college_id == user.college_id,
+            CourseMaterial.offering_id == offering.id,
+        ).order_by(CourseMaterial.created_at.desc(), CourseMaterial.id.desc())).all()
+    ]
+
+
+@router.get("/materials/{material_id}/download")
+def download_course_material(
+    material_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    material = require_college_record(db.get(CourseMaterial, material_id), user)
+    offering = require_college_record(db.get(CourseOffering, material.offering_id), user)
+    _require_material_access(db, offering, user)
+    safe_name = quote(material.filename, safe="")
+    return Response(
+        content=material.content,
+        media_type=material.content_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{safe_name}"},
+    )
+
+
+@router.post("/materials/{material_id}/learning-tools")
+def generate_material_learning_tool(
+    material_id: int,
+    data: LearningToolIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    material = require_college_record(db.get(CourseMaterial, material_id), user)
+    offering = require_college_record(db.get(CourseOffering, material.offering_id), user)
+    _require_material_access(db, offering, user)
+    if not settings.OPENROUTER_API_KEY:
+        raise HTTPException(status_code=503, detail="Set OPENROUTER_API_KEY to use AI learning tools")
+    try:
+        source = extract_material_text(material.filename, material.content)
+    except MaterialTextError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    try:
+        result = generate_learning_content(
+            settings.OPENROUTER_API_KEY,
+            settings.OPENROUTER_MODEL,
+            data.tool,
+            material.title,
+            source,
+        )
+    except OpenAIError as error:
+        logger.warning(
+            "OpenRouter request failed: status=%s request_id=%s",
+            getattr(error, "status_code", None),
+            getattr(error, "request_id", None),
+        )
+        raise HTTPException(status_code=502, detail="AI could not generate study material") from None
+    except LearningOutputError as error:
+        logger.warning("OpenRouter returned no structured output: %s", error)
+        raise HTTPException(status_code=502, detail="AI could not generate study material") from None
+    except ValueError as error:
+        details = error.errors(include_input=False) if hasattr(error, "errors") else type(error).__name__
+        logger.warning("OpenRouter returned invalid structured output: %s", details)
+        raise HTTPException(status_code=502, detail="AI could not generate study material") from None
+    return {"tool": data.tool, **result}
+
+
 @router.get("/offerings/{offering_id}/attendance")
 def list_offering_attendance(
     offering_id: int,
@@ -613,11 +748,19 @@ def create_attendance_qr(
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
     if offering.faculty_id != user.id:
         raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    session = db.scalar(select(CourseSession).where(
+        CourseSession.college_id == user.college_id,
+        CourseSession.offering_id == offering.id,
+        CourseSession.weekday == data.attended_on.isoweekday(),
+    ).order_by(CourseSession.starts_at))
+    if session is None:
+        raise HTTPException(status_code=422, detail="No class is scheduled for this date")
     expires_at = datetime.now(UTC) + timedelta(seconds=8)
     token = jwt.encode(
         {
             "type": "attendance_qr",
             "offering_id": offering.id,
+            "session_id": session.id,
             "college_id": user.college_id,
             "attended_on": data.attended_on.isoformat(),
             "exp": expires_at,
@@ -637,6 +780,7 @@ def check_in_with_attendance_qr(
     try:
         claims = jwt.decode(data.token, settings.JWT_SECRET, algorithms=["HS256"])
         offering_id = int(claims["offering_id"])
+        session_id = int(claims["session_id"])
         attended_on = date.fromisoformat(claims["attended_on"])
         if claims.get("type") != "attendance_qr" or claims.get("college_id") != user.college_id:
             raise ValueError
@@ -644,6 +788,14 @@ def check_in_with_attendance_qr(
         raise HTTPException(status_code=400, detail="QR code is invalid or expired") from None
 
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    session = db.scalar(select(CourseSession).where(
+        CourseSession.id == session_id,
+        CourseSession.college_id == user.college_id,
+        CourseSession.offering_id == offering.id,
+        CourseSession.weekday == attended_on.isoweekday(),
+    ))
+    if session is None:
+        raise HTTPException(status_code=400, detail="QR code is invalid or expired")
     enrollment = db.scalar(select(Enrollment).where(
         Enrollment.college_id == user.college_id,
         Enrollment.offering_id == offering.id,
@@ -766,3 +918,29 @@ def _offering_out(offering: CourseOffering, course: Course, term: AcademicTerm) 
             "faculty_id": offering.faculty_id, "section": offering.section, "room": offering.room,
             "capacity": offering.capacity, "course_code": course.code, "course_title": course.title,
             "term_name": term.name}
+
+
+def _require_material_access(db: Session, offering: CourseOffering, user: User) -> None:
+    if user.role == "faculty" and offering.faculty_id == user.id:
+        return
+    if user.role == "student" and db.scalar(select(Enrollment.id).where(
+        Enrollment.college_id == user.college_id,
+        Enrollment.offering_id == offering.id,
+        Enrollment.student_id == user.id,
+        Enrollment.status == "enrolled",
+    )) is not None:
+        return
+    raise HTTPException(status_code=403, detail="Course material access is restricted")
+
+
+def _material_out(material: CourseMaterial) -> dict:
+    return {
+        "id": material.id,
+        "offering_id": material.offering_id,
+        "title": material.title,
+        "description": material.description,
+        "filename": material.filename,
+        "content_type": material.content_type,
+        "size_bytes": material.size_bytes,
+        "created_at": material.created_at,
+    }

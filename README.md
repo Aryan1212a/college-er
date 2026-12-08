@@ -15,8 +15,11 @@ cp .env.example .env
 # Edit .env and set unique database and JWT secrets before exposing this service.
 # Set APP_ENV=production for deployment; production rejects placeholder secrets and database credentials.
 docker compose up --build -d
+docker compose exec api alembic upgrade head
 docker compose exec api python seed.py
 ```
+
+AI summaries, quizzes, and flashcards use OpenRouter. Set `OPENROUTER_API_KEY` in `.env`; the default model is `openrouter/free`. You can select a specific OpenRouter model with `OPENROUTER_MODEL`.
 
 API docs: <http://localhost:8000/docs>
 
@@ -44,6 +47,8 @@ Roles are `admin`, `registrar`, `faculty`, and `student`. Authentication is scop
 - Catalog: `GET/POST /api/v1/departments`, `/programs`, `/terms`, `/courses`
 - Registration: `GET/POST /api/v1/offerings`, `GET/POST /api/v1/program-enrollments`, `GET/POST /api/v1/enrollments`, course session management
 - Academic records: faculty assessment, grade and attendance entry/review; faculty QR codes rotate every 5 seconds and expire after 8 seconds, and enrolled students can scan them to check in; student grades, invoices, offerings, and notices
+- LMS: assigned faculty upload PDF, text, Word, or PowerPoint materials up to 20 MB; enrolled students can browse and download course materials
+- AI study tools: enrolled students and assigned faculty can generate summaries, five-question quizzes, and flashcards from supported text based materials
 - Operational: create invoices and notices, `GET /api/v1/health`
 
 Managers can export attendance, enrollment, grade, and invoice reports as CSV files. New class sessions are checked for overlapping rooms, faculty, and course offerings. Payment processing, admissions, and registrar workflows beyond catalog and enrollment are not implemented yet.

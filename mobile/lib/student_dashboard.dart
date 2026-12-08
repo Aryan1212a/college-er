@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'course_materials_screen.dart';
 import 'services/api_client.dart';
 import 'student_pages.dart';
 import 'profile_screen.dart';
@@ -119,6 +120,16 @@ class _CollegeStudentDashboardState extends State<CollegeStudentDashboard> {
                                   'Academic Record',
                                   () => _open(
                                     StudentTranscriptScreen(api: widget.api),
+                                  ),
+                                ),
+                                _ActionCard(
+                                  Icons.menu_book_outlined,
+                                  'Learning materials',
+                                  () => _open(
+                                    StudentLearningMaterialsScreen(
+                                      api: widget.api,
+                                      offerings: widget.offerings,
+                                    ),
                                   ),
                                 ),
                                 _ActionCard(

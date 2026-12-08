@@ -1,5 +1,6 @@
 from datetime import date, datetime, time
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
@@ -245,6 +246,10 @@ class AttendanceCheckInIn(BaseModel):
 class AttendanceQrOut(BaseModel):
     token: str
     expires_at: datetime
+
+
+class LearningToolIn(BaseModel):
+    tool: Literal["summary", "quiz", "flashcards"]
 
 
 class InvoiceIn(BaseModel):

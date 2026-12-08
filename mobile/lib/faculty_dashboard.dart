@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'attendance_qr_screens.dart';
+import 'course_materials_screen.dart';
 import 'services/api_client.dart';
 import 'profile_screen.dart';
 import 'theme/app_theme.dart';
@@ -82,11 +83,19 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
   Future<void> _openCourse(Map<String, dynamic> course, String section) async {
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => FacultyOfferingScreen(
-          api: widget.api,
-          offering: course,
-          section: section,
-        ),
+        builder: (_) => section == 'materials'
+            ? CourseMaterialsScreen(
+                api: widget.api,
+                offeringId: course['id'] as int,
+                courseName:
+                    '${course['course_code']} · ${course['course_title']}',
+                canUpload: true,
+              )
+            : FacultyOfferingScreen(
+                api: widget.api,
+                offering: course,
+                section: section,
+              ),
       ),
     );
     if (mounted) await _loadCourses();
@@ -108,6 +117,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
                   ? Icons.fact_check_outlined
                   : section == 'assessments'
                   ? Icons.assignment_outlined
+                  : section == 'materials'
+                  ? Icons.menu_book_outlined
                   : Icons.grading_outlined,
             ),
             const SizedBox(height: 20),
@@ -133,6 +144,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
   Widget build(BuildContext context) => Scaffold(
     body: _selectedTab == 4
         ? ProfileScreen(api: widget.api, showAppBar: false)
+        : _selectedTab == 5
+        ? _moduleList('Learning Materials', 'materials')
         : _selectedTab == 1
         ? _moduleList('Attendance', 'attendance')
         : _selectedTab == 2
@@ -241,6 +254,10 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
         NavigationDestination(
           icon: Icon(Icons.person_outline),
           label: 'Profile',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.menu_book_outlined),
+          label: 'Materials',
         ),
       ],
     ),

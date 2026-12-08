@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -41,6 +42,38 @@ class ApiClient {
       headers: _headers(),
       body: jsonEncode(body),
     );
+    return _decode(response);
+  }
+
+  Future<Uint8List> getBytes(String path) async {
+    final response = await http.get(_uri(path), headers: _headers());
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final data = response.body.isEmpty ? null : jsonDecode(response.body);
+      final message = data is Map<String, dynamic> ? data['detail'] : null;
+      throw ApiException(
+        message?.toString() ?? 'Request failed (${response.statusCode})',
+        response.statusCode,
+      );
+    }
+    return response.bodyBytes;
+  }
+
+  Future<dynamic> uploadFile(
+    String path, {
+    required String filename,
+    required Uint8List bytes,
+    required Map<String, String> fields,
+  }) async {
+    final request = http.MultipartRequest('POST', _uri(path))
+      ..headers.addAll({
+        'ngrok-skip-browser-warning': 'true',
+        if (token != null) 'Authorization': 'Bearer $token',
+      })
+      ..fields.addAll(fields)
+      ..files.add(
+        http.MultipartFile.fromBytes('file', bytes, filename: filename),
+      );
+    final response = await http.Response.fromStream(await request.send());
     return _decode(response);
   }
 

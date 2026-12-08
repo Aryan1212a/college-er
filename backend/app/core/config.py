@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     SEED_ADMIN_EMAIL: str = "admin@college.edu"
     SEED_ADMIN_PASSWORD: str = "change-me-now"
     SEED_DEMO_PASSWORD: str = "change-me-now"
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_MODEL: str = "openrouter/free"
     CORS_ALLOWED_ORIGINS: str = "http://localhost,http://127.0.0.1,http://localhost:5000,http://127.0.0.1:5000"
 
     @model_validator(mode="after")
