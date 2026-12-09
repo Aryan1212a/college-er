@@ -19,7 +19,7 @@ docker compose exec api alembic upgrade head
 docker compose exec api python seed.py
 ```
 
-AI summaries, quizzes, and flashcards use OpenRouter. Set `OPENROUTER_API_KEY` in `.env`; the default model is `openrouter/free`. You can select a specific OpenRouter model with `OPENROUTER_MODEL`.
+AI summaries, quizzes, and flashcards use OpenRouter. The course tutor searches uploaded course materials first and uses OpenRouter web search when they cannot support an answer; web citations appear separately from course citations. Set `OPENROUTER_API_KEY` in `.env`; the default model is `openrouter/free`. Web fallback uses OpenRouter credits for search and model usage. You can select a specific OpenRouter model with `OPENROUTER_MODEL`.
 
 API docs: <http://localhost:8000/docs>
 

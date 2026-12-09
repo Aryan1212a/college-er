@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 import csv
 import io
 import logging
@@ -28,7 +29,7 @@ from app.core.passwords import hash_password
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import (
-    AcademicTerm, Assessment, Attendance, College, Course, CourseMaterial, CourseOffering, Department,
+    AcademicTerm, Assignment, AssignmentSubmission, Assessment, Attendance, College, Course, CourseMaterial, CourseOffering, Department,
     CourseSession, Enrollment, FeeInvoice, Grade, MaterialChunk, Notice, Program, ProgramEnrollment, User,
 )
 from app.schemas import (
@@ -55,6 +56,13 @@ _MATERIAL_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".ppt": "application/vnd.ms-powerpoint",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+_ASSIGNMENT_TYPES = {
+    **_MATERIAL_TYPES,
+    ".zip": "application/zip",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
 }
 
 
@@ -572,6 +580,176 @@ def list_assessments(offering_id: int, user: User = Depends(require_roles("facul
     ).order_by(Assessment.id)).all()
 
 
+@router.post("/offerings/{offering_id}/assignments", status_code=201)
+async def create_assignment(
+    offering_id: int,
+    title: str = Form(min_length=2, max_length=200),
+    description: str | None = Form(default=None, max_length=10000),
+    due_on: date | None = Form(default=None),
+    max_score: Decimal = Form(default=Decimal("100"), gt=0, le=10000),
+    file: UploadFile | None = File(default=None),
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    clean_title = title.strip()
+    if len(clean_title) < 2:
+        raise HTTPException(status_code=422, detail="Title must be at least 2 characters")
+    content, filename, content_type = await _read_assignment_file(file) if file else (None, None, None)
+    assignment = Assignment(
+        college_id=user.college_id,
+        offering_id=offering.id,
+        created_by=user.id,
+        title=clean_title,
+        description=description.strip() if description and description.strip() else None,
+        due_on=due_on,
+        max_score=max_score,
+        filename=filename,
+        content_type=content_type,
+        size_bytes=len(content) if content is not None else None,
+        content=content,
+    )
+    _create(db, assignment)
+    return _assignment_out(assignment)
+
+
+@router.get("/offerings/{offering_id}/assignments")
+def list_offering_assignments(
+    offering_id: int,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    if offering.faculty_id != user.id:
+        raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    assignments = db.scalars(select(Assignment).where(
+        Assignment.college_id == user.college_id,
+        Assignment.offering_id == offering.id,
+    ).order_by(Assignment.due_on, Assignment.id)).all()
+    counts = dict(db.execute(
+        select(AssignmentSubmission.assignment_id, func.count(AssignmentSubmission.id))
+        .where(AssignmentSubmission.assignment_id.in_([row.id for row in assignments]))
+        .group_by(AssignmentSubmission.assignment_id)
+    ).all()) if assignments else {}
+    return [{**_assignment_out(row), "submission_count": counts.get(row.id, 0)} for row in assignments]
+
+
+@router.get("/me/assignments")
+def my_assignments(user: User = Depends(require_roles("student")), db: Session = Depends(get_db)):
+    rows = db.execute(
+        select(Assignment, CourseOffering, Course, AcademicTerm, AssignmentSubmission)
+        .join(CourseOffering, Assignment.offering_id == CourseOffering.id)
+        .join(Course, CourseOffering.course_id == Course.id)
+        .join(AcademicTerm, CourseOffering.term_id == AcademicTerm.id)
+        .join(Enrollment, Enrollment.offering_id == CourseOffering.id)
+        .outerjoin(AssignmentSubmission, (AssignmentSubmission.assignment_id == Assignment.id) &
+                   (AssignmentSubmission.enrollment_id == Enrollment.id))
+        .where(Assignment.college_id == user.college_id, Enrollment.student_id == user.id,
+               Enrollment.status == "enrolled")
+        .order_by(Assignment.due_on, Assignment.id.desc())
+    ).all()
+    result = []
+    for assignment, offering, course, term, submission in rows:
+        result.append({
+            **_assignment_out(assignment),
+            "course_code": course.code,
+            "course_title": course.title,
+            "term_name": term.name,
+            "submission": None if submission is None else {
+                "id": submission.id,
+                "filename": submission.filename,
+                "submitted_at": submission.submitted_at,
+            },
+        })
+    return result
+
+
+@router.post("/assignments/{assignment_id}/submissions", status_code=201)
+async def submit_assignment(
+    assignment_id: int,
+    file: UploadFile = File(),
+    user: User = Depends(require_roles("student")),
+    db: Session = Depends(get_db),
+):
+    assignment = require_college_record(db.get(Assignment, assignment_id), user)
+    _, enrollment = _require_assignment_access(db, assignment, user)
+    if assignment.due_on and assignment.due_on < date.today():
+        raise HTTPException(status_code=422, detail="The assignment deadline has passed")
+    content, filename, content_type = await _read_assignment_file(file)
+    submission = db.scalar(select(AssignmentSubmission).where(
+        AssignmentSubmission.assignment_id == assignment.id,
+        AssignmentSubmission.enrollment_id == enrollment.id,
+    ))
+    if submission is None:
+        submission = AssignmentSubmission(
+            college_id=user.college_id,
+            assignment_id=assignment.id,
+            enrollment_id=enrollment.id,
+            filename=filename,
+            content_type=content_type,
+            size_bytes=len(content),
+            content=content,
+        )
+        db.add(submission)
+    else:
+        submission.filename = filename
+        submission.content_type = content_type
+        submission.size_bytes = len(content)
+        submission.content = content
+        submission.submitted_at = datetime.now(UTC)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Submission changed concurrently; retry") from None
+    db.refresh(submission)
+    return {"id": submission.id, "filename": submission.filename, "submitted_at": submission.submitted_at}
+
+
+@router.get("/assignments/{assignment_id}/submissions")
+def list_assignment_submissions(
+    assignment_id: int,
+    user: User = Depends(require_roles("faculty")),
+    db: Session = Depends(get_db),
+):
+    assignment = require_college_record(db.get(Assignment, assignment_id), user)
+    _require_assignment_access(db, assignment, user)
+    rows = db.execute(select(AssignmentSubmission, Enrollment, User).join(
+        Enrollment, AssignmentSubmission.enrollment_id == Enrollment.id,
+    ).join(User, Enrollment.student_id == User.id).where(
+        AssignmentSubmission.assignment_id == assignment.id,
+        AssignmentSubmission.college_id == user.college_id,
+    ).order_by(User.full_name)).all()
+    return [{"id": item.id, "student_name": student.full_name, "student_number": student.student_number,
+             "filename": item.filename, "size_bytes": item.size_bytes, "submitted_at": item.submitted_at}
+            for item, _, student in rows]
+
+
+@router.get("/assignments/{assignment_id}/download")
+def download_assignment(assignment_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    assignment = require_college_record(db.get(Assignment, assignment_id), user)
+    _require_assignment_access(db, assignment, user)
+    if assignment.content is None or assignment.filename is None:
+        raise HTTPException(status_code=404, detail="This assignment has no attached file")
+    return _download_response(assignment.content, assignment.content_type, assignment.filename)
+
+
+@router.get("/assignment-submissions/{submission_id}/download")
+def download_assignment_submission(
+    submission_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    submission = require_college_record(db.get(AssignmentSubmission, submission_id), user)
+    assignment = require_college_record(db.get(Assignment, submission.assignment_id), user)
+    offering, enrollment = _require_assignment_access(db, assignment, user)
+    if user.role == "student" and enrollment.id != submission.enrollment_id:
+        raise HTTPException(status_code=403, detail="Submission belongs to another student")
+    return _download_response(submission.content, submission.content_type, submission.filename)
+
+
 @router.post("/offerings/{offering_id}/materials", status_code=201)
 async def upload_course_material(
     offering_id: int,
@@ -702,8 +880,6 @@ def ask_course_tutor(
         CourseMaterial.college_id == user.college_id,
         CourseMaterial.offering_id == offering.id,
     ).order_by(CourseMaterial.id)).all()
-    if not materials:
-        raise HTTPException(status_code=404, detail="This course has no learning materials")
 
     contexts = []
     for material in materials:
@@ -734,24 +910,47 @@ def ask_course_tutor(
             "content": chunk.content,
         } for chunk in chunks)
 
-    if not contexts:
-        raise HTTPException(status_code=422, detail="No course materials contain readable text")
     retrieved = retrieve_relevant_chunks(data.question, contexts)
-    if not retrieved:
-        return {"answer": "I couldn't find relevant information in this course's materials. Try asking about a specific topic from the notes.", "sources": []}
+    question = (
+        "Previous conversation (context only):\n"
+        + "\n".join(f"{turn.role}: {turn.content}" for turn in data.history[-8:])
+        + "\n\nCurrent question: "
+        + data.question.strip()
+        if data.history
+        else data.question.strip()
+    )
     try:
+        if retrieved:
+            result = generate_tutor_answer(
+                settings.OPENROUTER_API_KEY,
+                settings.OPENROUTER_MODEL,
+                question,
+                retrieved,
+            )
+            by_id = {chunk["id"]: chunk for chunk in retrieved}
+            course_sources = [
+                by_id[source_id]
+                for source_id in dict.fromkeys(result["citation_ids"])
+                if source_id in by_id
+            ] if result["answerable"] else []
+            if result["answerable"] and course_sources:
+                return {
+                    "answer": result["answer"],
+                    "sources": [
+                        {"type": "course", "title": source["title"],
+                         "filename": source["filename"],
+                         "chunk": source["chunk_index"] + 1,
+                         "excerpt": source["content"]}
+                        for source in course_sources
+                    ],
+                }
+
         result = generate_tutor_answer(
             settings.OPENROUTER_API_KEY,
             settings.OPENROUTER_MODEL,
-            (
-                "Previous conversation (context only):\n"
-                + "\n".join(f"{turn.role}: {turn.content}" for turn in data.history[-8:])
-                + "\n\nCurrent question: "
-                + data.question.strip()
-                if data.history
-                else data.question.strip()
-            ),
+            question,
             retrieved,
+            web_search=True,
         )
     except OpenAIError as error:
         logger.warning(
@@ -765,19 +964,16 @@ def ask_course_tutor(
         logger.warning("OpenRouter tutor returned invalid structured output: %s", details)
         raise HTTPException(status_code=502, detail="The course tutor could not produce a cited answer") from None
 
-    by_id = {chunk["id"]: chunk for chunk in retrieved}
-    sources = (
-        [by_id[source_id] for source_id in dict.fromkeys(result["citation_ids"]) if source_id in by_id]
-        if result["answerable"] else []
-    )
-    if result["answerable"] and not sources:
-        return {"answer": "I couldn't produce a source-backed answer. Try asking a more specific question.", "sources": []}
+    web_sources = result.get("web_sources", []) if result["answerable"] else []
+    if not web_sources:
+        return {
+            "answer": "I couldn't find a supported answer in the course materials or reliable web sources. Try asking in a different way.",
+            "sources": [],
+        }
     return {
         "answer": result["answer"],
         "sources": [
-            {"title": source["title"], "filename": source["filename"],
-             "chunk": source["chunk_index"] + 1, "excerpt": source["content"]}
-            for source in sources
+            {"type": "web", **source} for source in web_sources
         ],
     }
 
@@ -1052,6 +1248,61 @@ def _offering_out(offering: CourseOffering, course: Course, term: AcademicTerm) 
             "faculty_id": offering.faculty_id, "section": offering.section, "room": offering.room,
             "capacity": offering.capacity, "course_code": course.code, "course_title": course.title,
             "term_name": term.name}
+
+
+def _assignment_out(assignment: Assignment) -> dict:
+    return {
+        "id": assignment.id,
+        "offering_id": assignment.offering_id,
+        "title": assignment.title,
+        "description": assignment.description,
+        "due_on": assignment.due_on,
+        "max_score": assignment.max_score,
+        "filename": assignment.filename,
+        "content_type": assignment.content_type,
+        "size_bytes": assignment.size_bytes,
+        "created_at": assignment.created_at,
+    }
+
+
+def _require_assignment_access(
+    db: Session, assignment: Assignment, user: User,
+) -> tuple[CourseOffering, Enrollment | None]:
+    offering = require_college_record(db.get(CourseOffering, assignment.offering_id), user)
+    if user.role == "faculty" and offering.faculty_id == user.id:
+        return offering, None
+    if user.role == "student":
+        enrollment = db.scalar(select(Enrollment).where(
+            Enrollment.college_id == user.college_id,
+            Enrollment.offering_id == offering.id,
+            Enrollment.student_id == user.id,
+            Enrollment.status == "enrolled",
+        ))
+        if enrollment is not None:
+            return offering, enrollment
+    raise HTTPException(status_code=403, detail="Assignment access is restricted")
+
+
+async def _read_assignment_file(file: UploadFile) -> tuple[bytes, str, str]:
+    filename = PurePosixPath((file.filename or "").replace("\\", "/")).name
+    extension = PurePosixPath(filename).suffix.lower()
+    if not filename or len(filename) > 255 or extension not in _ASSIGNMENT_TYPES:
+        raise HTTPException(status_code=422, detail="Use a PDF, text, Word, PowerPoint, ZIP, or image file")
+    content = await file.read(_MATERIAL_MAX_BYTES + 1)
+    if not content:
+        raise HTTPException(status_code=422, detail="The file is empty")
+    if len(content) > _MATERIAL_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Files must be 20 MB or smaller")
+    return content, filename, _ASSIGNMENT_TYPES[extension]
+
+
+def _download_response(content: bytes, content_type: str | None, filename: str) -> Response:
+    safe_name = quote(filename, safe="")
+    return Response(
+        content=content,
+        media_type=content_type or "application/octet-stream",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{safe_name}"},
+    )
 
 
 def _require_scheduled_attendance_day(

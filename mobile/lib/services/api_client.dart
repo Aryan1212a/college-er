@@ -71,15 +71,26 @@ class ApiClient {
     required Uint8List bytes,
     required Map<String, String> fields,
   }) async {
+    return postForm(path, fields: fields, filename: filename, bytes: bytes);
+  }
+
+  Future<dynamic> postForm(
+    String path, {
+    required Map<String, String> fields,
+    String? filename,
+    Uint8List? bytes,
+  }) async {
     final request = http.MultipartRequest('POST', _uri(path))
       ..headers.addAll({
         'ngrok-skip-browser-warning': 'true',
         if (token != null) 'Authorization': 'Bearer $token',
       })
-      ..fields.addAll(fields)
-      ..files.add(
+      ..fields.addAll(fields);
+    if (filename != null && bytes != null) {
+      request.files.add(
         http.MultipartFile.fromBytes('file', bytes, filename: filename),
       );
+    }
     final response = await http.Response.fromStream(await request.send());
     return _decode(response);
   }

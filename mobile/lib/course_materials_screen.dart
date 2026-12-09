@@ -182,7 +182,7 @@ class _CourseMaterialsScreenState extends State<CourseMaterialsScreen> {
               icon: const Icon(Icons.upload_file_outlined),
               label: const Text('Upload material'),
             ),
-          if (!_loading && _materials.isNotEmpty) ...[
+          if (!_loading) ...[
             const SizedBox(height: 8),
             OutlinedButton.icon(
               onPressed: () => _openTutor(),
@@ -206,7 +206,9 @@ class _CourseMaterialsScreenState extends State<CourseMaterialsScreen> {
           else if (_materials.isEmpty)
             const Padding(
               padding: EdgeInsets.all(24),
-              child: Text('No course materials have been uploaded.'),
+              child: Text(
+                'No course materials have been uploaded. The tutor can search online when it cannot find a course answer.',
+              ),
             )
           else
             ..._materials.map((row) {
@@ -442,7 +444,7 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '${widget.courseName} · answers cite course materials',
+                  '${widget.courseName} · course materials first, web sources if needed',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ),
@@ -560,15 +562,21 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
                                       child: ExpansionTile(
                                         tilePadding: EdgeInsets.zero,
                                         childrenPadding: EdgeInsets.zero,
-                                        leading: const Icon(
-                                          Icons.menu_book_outlined,
+                                        leading: Icon(
+                                          item['type'] == 'web'
+                                              ? Icons.public
+                                              : Icons.menu_book_outlined,
                                         ),
                                         title: Text(
-                                          item['title']?.toString() ??
-                                              'Course source',
+                                          item['type'] == 'web'
+                                              ? 'Web · ${item['title'] ?? 'Source'}'
+                                              : item['title']?.toString() ??
+                                                    'Course source',
                                         ),
                                         subtitle: Text(
-                                          '${item['filename']} · chunk ${item['chunk']}',
+                                          item['type'] == 'web'
+                                              ? 'Online source · URL below'
+                                              : 'Course material · ${item['filename']} · chunk ${item['chunk']}',
                                         ),
                                         children: [
                                           Align(
@@ -583,6 +591,18 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
                                               ),
                                             ),
                                           ),
+                                          if (item['type'] == 'web')
+                                            Align(
+                                              alignment: Alignment.centerLeft,
+                                              child: Padding(
+                                                padding: const EdgeInsets.only(
+                                                  bottom: 8,
+                                                ),
+                                                child: SelectableText(
+                                                  item['url']?.toString() ?? '',
+                                                ),
+                                              ),
+                                            ),
                                         ],
                                       ),
                                     ),

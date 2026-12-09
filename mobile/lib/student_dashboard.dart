@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'assignment_screens.dart';
 import 'course_materials_screen.dart';
 import 'services/api_client.dart';
 import 'student_pages.dart';
@@ -113,6 +114,13 @@ class _CollegeStudentDashboardState extends State<CollegeStudentDashboard> {
                                   'Grades',
                                   () => _open(
                                     StudentGradesScreen(api: widget.api),
+                                  ),
+                                ),
+                                _ActionCard(
+                                  Icons.assignment_outlined,
+                                  'Assignments',
+                                  () => _open(
+                                    StudentAssignmentsScreen(api: widget.api),
                                   ),
                                 ),
                                 _ActionCard(
@@ -403,6 +411,7 @@ class _CollegeStudentDashboardState extends State<CollegeStudentDashboard> {
               2 => StudentScheduleScreen(api: widget.api),
               3 => StudentNoticesScreen(api: widget.api),
               4 => ProfileScreen(api: widget.api, showAppBar: false),
+              5 => StudentAssignmentsScreen(api: widget.api),
               _ => const SizedBox.shrink(),
             },
       bottomNavigationBar: NavigationBar(
@@ -427,6 +436,10 @@ class _CollegeStudentDashboardState extends State<CollegeStudentDashboard> {
           NavigationDestination(
             icon: Icon(Icons.person_outline),
             label: 'Profile',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.assignment_outlined),
+            label: 'Assignments',
           ),
         ],
         onDestinationSelected: (index) => setState(() => _selectedTab = index),

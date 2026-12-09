@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'attendance_qr_screens.dart';
+import 'assignment_screens.dart';
 import 'course_materials_screen.dart';
 import 'services/api_client.dart';
 import 'profile_screen.dart';
@@ -50,6 +51,7 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
             widget.api.get('/api/v1/offerings/$id/enrollments'),
             widget.api.get('/api/v1/offerings/$id/assessments'),
             widget.api.get('/api/v1/offerings/$id/sessions'),
+            widget.api.get('/api/v1/offerings/$id/assignments'),
           ]);
           return {
             ...Map<String, dynamic>.from(offering),
@@ -58,6 +60,7 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
                 .length,
             'assessment_count': (data[1] as List).length,
             'sessions': data[2] as List,
+            'assignment_count': (data[3] as List).length,
           };
         }),
       );
@@ -85,7 +88,14 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
   Future<void> _openCourse(Map<String, dynamic> course, String section) async {
     await Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => section == 'materials'
+        builder: (_) => section == 'assignments'
+            ? FacultyAssignmentsScreen(
+                api: widget.api,
+                offeringId: course['id'] as int,
+                courseName:
+                    '${course['course_code']} · ${course['course_title']}',
+              )
+            : section == 'materials'
             ? CourseMaterialsScreen(
                 api: widget.api,
                 offeringId: course['id'] as int,
@@ -121,6 +131,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
                   ? Icons.fact_check_outlined
                   : section == 'assessments'
                   ? Icons.assignment_outlined
+                  : section == 'assignments'
+                  ? Icons.upload_file_outlined
                   : section == 'materials'
                   ? Icons.menu_book_outlined
                   : Icons.grading_outlined,
@@ -183,6 +195,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
   Widget build(BuildContext context) => Scaffold(
     body: _selectedTab == 4
         ? ProfileScreen(api: widget.api, showAppBar: false)
+        : _selectedTab == 6
+        ? _moduleList('Assignments', 'assignments')
         : _selectedTab == 5
         ? _moduleList('Learning Materials', 'materials')
         : _selectedTab == 1
@@ -297,6 +311,10 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
         NavigationDestination(
           icon: Icon(Icons.menu_book_outlined),
           label: 'Materials',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.upload_file_outlined),
+          label: 'Assignments',
         ),
       ],
     ),
