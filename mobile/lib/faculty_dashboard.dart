@@ -49,6 +49,7 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
           final data = await Future.wait([
             widget.api.get('/api/v1/offerings/$id/enrollments'),
             widget.api.get('/api/v1/offerings/$id/assessments'),
+            widget.api.get('/api/v1/offerings/$id/sessions'),
           ]);
           return {
             ...Map<String, dynamic>.from(offering),
@@ -56,6 +57,7 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
                 .where((row) => row['status'] == 'enrolled')
                 .length,
             'assessment_count': (data[1] as List).length,
+            'sessions': data[2] as List,
           };
         }),
       );
@@ -112,7 +114,9 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
           children: [
             _FacultyPageTitle(
               title: title,
-              subtitle: 'Select a course to manage ${title.toLowerCase()}.',
+              subtitle: section == 'attendance'
+                  ? 'Open a class scheduled for today to mark attendance.'
+                  : 'Select a course to manage ${title.toLowerCase()}.',
               icon: section == 'attendance'
                   ? Icons.fact_check_outlined
                   : section == 'assessments'
@@ -128,12 +132,47 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
               ErrorState(message: _loadError!, onRetry: _loadCourses)
             else if (_courses.isEmpty)
               const EmptyState(message: 'No offerings are assigned to you.'),
-            ..._courses.map(
-              (course) => _OfferingCard(
-                course: course,
-                onTap: () => _openCourse(course, section),
+            if (section == 'attendance')
+              ..._courses.expand((course) {
+                final todaysSessions = (course['sessions'] as List)
+                    .where(
+                      (session) => session['weekday'] == DateTime.now().weekday,
+                    )
+                    .toList();
+                return todaysSessions.map(
+                  (session) => Card(
+                    child: ListTile(
+                      leading: const CircleAvatar(
+                        child: Icon(Icons.fact_check_outlined),
+                      ),
+                      title: Text(
+                        '${course['course_code']} · ${course['course_title']}',
+                      ),
+                      subtitle: Text(
+                        '${session['starts_at']}–${session['ends_at']} · ${session['room'] ?? course['room'] ?? 'Room TBD'}',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _openCourse(course, section),
+                    ),
+                  ),
+                );
+              })
+            else
+              ..._courses.map(
+                (course) => _OfferingCard(
+                  course: course,
+                  onTap: () => _openCourse(course, section),
+                ),
               ),
-            ),
+            if (section == 'attendance' &&
+                !_courses.any(
+                  (course) => (course['sessions'] as List).any(
+                    (session) => session['weekday'] == DateTime.now().weekday,
+                  ),
+                ))
+              const EmptyState(
+                message: 'No classes are scheduled for you today.',
+              ),
           ],
         ),
       ),
@@ -501,6 +540,9 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
   bool _saving = false;
   String? _error;
   String? _loadError;
+
+  bool get _hasSessionToday =>
+      _sessions.any((session) => session['weekday'] == DateTime.now().weekday);
 
   @override
   void initState() {
@@ -922,65 +964,18 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
                           ),
                         ),
                       ),
-                    if (widget.section == 'all' ||
-                        widget.section == 'attendance') ...[
+                    if (widget.section != 'assessments' &&
+                        widget.section != 'marks' &&
+                        !_hasSessionToday)
+                      const EmptyState(
+                        message:
+                            'Attendance is available only on a scheduled class day.',
+                      ),
+                    if ((widget.section == 'all' ||
+                            widget.section == 'attendance') &&
+                        _hasSessionToday) ...[
                       SectionHeader(
                         'Attendance · ${MaterialLocalizations.of(context).formatMediumDate(_attendanceDate)}',
-                        trailing: IconButton(
-                          tooltip: 'Choose attendance date',
-                          icon: const Icon(Icons.calendar_month_outlined),
-                          onPressed: _saving
-                              ? null
-                              : () async {
-                                  final selected = await showDatePicker(
-                                    context: context,
-                                    initialDate: _attendanceDate,
-                                    firstDate: DateTime(2000),
-                                    lastDate: DateTime(2100),
-                                  );
-                                  if (selected != null) {
-                                    if (!context.mounted) return;
-                                    final hasChanges = _students.any(
-                                      (student) =>
-                                          _attendance[student['id'] as int] !=
-                                          _savedAttendance[student['id']
-                                              as int],
-                                    );
-                                    if (hasChanges) {
-                                      final discard = await showDialog<bool>(
-                                        context: context,
-                                        builder: (context) => AlertDialog(
-                                          title: const Text(
-                                            'Discard attendance edits?',
-                                          ),
-                                          content: const Text(
-                                            'Unsaved attendance changes will be lost when you change the date.',
-                                          ),
-                                          actions: [
-                                            TextButton(
-                                              onPressed: () =>
-                                                  Navigator.pop(context, false),
-                                              child: const Text('Keep editing'),
-                                            ),
-                                            FilledButton(
-                                              onPressed: () =>
-                                                  Navigator.pop(context, true),
-                                              child: const Text(
-                                                'Discard changes',
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      );
-                                      if (discard != true || !mounted) return;
-                                    }
-                                    setState(() => _attendanceDate = selected);
-                                    _attendance.clear();
-                                    _savedAttendance.clear();
-                                    await _load();
-                                  }
-                                },
-                        ),
                       ),
                       Card(
                         child: Padding(

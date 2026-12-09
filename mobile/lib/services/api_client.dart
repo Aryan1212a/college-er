@@ -45,6 +45,13 @@ class ApiClient {
     return _decode(response);
   }
 
+  Future<void> delete(String path) async {
+    final response = await http.delete(_uri(path), headers: _headers());
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      _decode(response);
+    }
+  }
+
   Future<Uint8List> getBytes(String path) async {
     final response = await http.get(_uri(path), headers: _headers());
     if (response.statusCode < 200 || response.statusCode >= 300) {

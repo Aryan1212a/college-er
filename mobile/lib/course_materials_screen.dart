@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'services/api_client.dart';
@@ -285,11 +288,66 @@ class CourseTutorScreen extends StatefulWidget {
 }
 
 class _CourseTutorScreenState extends State<CourseTutorScreen> {
+  static const _storage = FlutterSecureStorage();
   final _question = TextEditingController();
   final _scroll = ScrollController();
   final List<Map<String, dynamic>> _messages = [];
   bool _sending = false;
   String? _error;
+  String? _lastQuestion;
+  bool _historyLoaded = false;
+
+  String get _historyKey => 'tutor_history_${widget.offeringId}';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadHistory();
+  }
+
+  Future<void> _loadHistory() async {
+    try {
+      final saved = await _storage.read(key: _historyKey);
+      if (saved != null && widget.api.token != null) {
+        final record = jsonDecode(saved) as Map<String, dynamic>;
+        if (record['token'] == widget.api.token && mounted) {
+          _messages.addAll(
+            (record['messages'] as List).map(
+              (item) => Map<String, dynamic>.from(item),
+            ),
+          );
+        } else {
+          await _storage.delete(key: _historyKey);
+        }
+      }
+    } catch (_) {
+      // Keep the tutor usable when local history is unavailable or corrupt.
+    } finally {
+      if (mounted) setState(() => _historyLoaded = true);
+    }
+  }
+
+  Future<void> _saveHistory() async {
+    final token = widget.api.token;
+    if (token == null) return;
+    try {
+      await _storage.write(
+        key: _historyKey,
+        value: jsonEncode({
+          'token': token,
+          'messages': _messages.length > 100
+              ? _messages.sublist(_messages.length - 100)
+              : _messages,
+        }),
+      );
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _error = 'Could not save this conversation on your device.',
+        );
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -298,22 +356,43 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
     super.dispose();
   }
 
-  Future<void> _send() async {
-    final question = _question.text.trim();
+  Future<void> _send({String? retry}) async {
+    final question = (retry ?? _question.text).trim();
     if (_sending || question.length < 2) return;
-    _question.clear();
+    final previousMessages =
+        retry != null && _messages.isNotEmpty && _messages.last['user'] == true
+        ? _messages.take(_messages.length - 1)
+        : _messages;
+    final history = previousMessages
+        .map(
+          (message) => {
+            'role': message['user'] == true ? 'user' : 'assistant',
+            'content': (message['text'] ?? message['answer'] ?? '').toString(),
+          },
+        )
+        .where((turn) => (turn['content'] as String).isNotEmpty)
+        .toList()
+        .reversed
+        .take(8)
+        .toList()
+        .reversed
+        .toList();
+    if (retry == null) _question.clear();
     setState(() {
       _sending = true;
       _error = null;
-      _messages.add({'user': true, 'text': question});
+      _lastQuestion = question;
+      if (retry == null) _messages.add({'user': true, 'text': question});
     });
+    await _saveHistory();
     try {
       final result = await widget.api.post(
         '/api/v1/offerings/${widget.offeringId}/tutor',
-        {'question': question},
+        {'question': question, 'history': history},
       );
       if (mounted) {
         setState(() => _messages.add(Map<String, dynamic>.from(result)));
+        await _saveHistory();
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (_scroll.hasClients) {
             _scroll.animateTo(
@@ -333,7 +412,26 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Course tutor')),
+    appBar: AppBar(
+      title: const Text('Course tutor'),
+      actions: [
+        IconButton(
+          tooltip: 'Clear saved conversation',
+          onPressed: _sending || _messages.isEmpty
+              ? null
+              : () async {
+                  setState(() {
+                    _messages.clear();
+                    _error = null;
+                  });
+                  try {
+                    await _storage.delete(key: _historyKey);
+                  } catch (_) {}
+                },
+          icon: const Icon(Icons.delete_outline),
+        ),
+      ],
+    ),
     body: Column(
       children: [
         Padding(
@@ -352,14 +450,51 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
           ),
         ),
         Expanded(
-          child: _messages.isEmpty
+          child: !_historyLoaded
+              ? const Center(child: CircularProgressIndicator())
+              : _messages.isEmpty
               ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Text(
-                      'Ask a question about this course. The tutor searches your course materials and shows its sources.',
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodyLarge,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.auto_awesome,
+                          size: 42,
+                          color: AppColors.primaryLight,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'What are you studying?',
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Ask questions grounded in ${widget.courseName} materials. Tap a prompt to get started. Your conversation is saved securely on this device.',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium,
+                        ),
+                        const SizedBox(height: 16),
+                        for (final prompt in [
+                          'Summarize the key ideas',
+                          'Explain a difficult concept',
+                          'Make a study plan',
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: ActionChip(
+                              avatar: const Icon(Icons.arrow_upward, size: 16),
+                              label: Text(prompt),
+                              onPressed: _sending
+                                  ? null
+                                  : () {
+                                      _question.text = prompt;
+                                      _send();
+                                    },
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                 )
@@ -371,9 +506,24 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
                     if (_sending && index == _messages.length) {
                       return const Align(
                         alignment: Alignment.centerLeft,
-                        child: Padding(
-                          padding: EdgeInsets.all(14),
-                          child: CircularProgressIndicator(),
+                        child: Card(
+                          child: Padding(
+                            padding: EdgeInsets.all(14),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                                SizedBox(width: 10),
+                                Text('Searching course materials…'),
+                              ],
+                            ),
+                          ),
                         ),
                       );
                     }
@@ -448,9 +598,22 @@ class _CourseTutorScreenState extends State<CourseTutorScreen> {
         if (_error != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Text(
-              _error!,
-              style: const TextStyle(color: AppColors.error),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    _error!,
+                    style: const TextStyle(color: AppColors.error),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _sending || _lastQuestion == null
+                      ? null
+                      : () => _send(retry: _lastQuestion),
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Retry'),
+                ),
+              ],
             ),
           ),
         SafeArea(

@@ -322,12 +322,44 @@ def list_offering_enrollments(offering_id: int, user: User = Depends(get_current
 @router.post("/offerings/{offering_id}/sessions", response_model=SessionOut, status_code=201)
 def create_session(offering_id: int, data: SessionIn, user: User = manager, db: Session = Depends(get_db)):
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
-    existing_sessions = db.execute(select(CourseSession, CourseOffering).join(
-        CourseOffering, CourseSession.offering_id == CourseOffering.id,
-    ).where(CourseSession.college_id == user.college_id,
-            CourseSession.weekday == data.weekday,
-            CourseSession.starts_at < data.ends_at,
-            CourseSession.ends_at > data.starts_at)).all()
+    _check_session_conflicts(db, user, offering, data)
+    return _create(db, CourseSession(college_id=user.college_id, offering_id=offering.id, **data.model_dump()))
+
+
+@router.patch("/sessions/{session_id}", response_model=SessionOut)
+def update_session(session_id: int, data: SessionIn, user: User = manager, db: Session = Depends(get_db)):
+    session = require_college_record(db.get(CourseSession, session_id), user)
+    offering = require_college_record(db.get(CourseOffering, session.offering_id), user)
+    _check_session_conflicts(db, user, offering, data, exclude_id=session.id)
+    for field, value in data.model_dump().items():
+        setattr(session, field, value)
+    db.commit()
+    db.refresh(session)
+    return session
+
+
+@router.delete("/sessions/{session_id}", status_code=204)
+def delete_session(session_id: int, user: User = manager, db: Session = Depends(get_db)):
+    session = require_college_record(db.get(CourseSession, session_id), user)
+    db.delete(session)
+    db.commit()
+
+
+def _check_session_conflicts(db: Session, user: User, offering: CourseOffering,
+                             data: SessionIn, exclude_id: int | None = None) -> None:
+    conditions = [
+        CourseSession.college_id == user.college_id,
+        CourseSession.weekday == data.weekday,
+        CourseSession.starts_at < data.ends_at,
+        CourseSession.ends_at > data.starts_at,
+    ]
+    if exclude_id is not None:
+        conditions.append(CourseSession.id != exclude_id)
+    existing_sessions = db.execute(
+        select(CourseSession, CourseOffering)
+        .join(CourseOffering, CourseSession.offering_id == CourseOffering.id)
+        .where(*conditions)
+    ).all()
     requested_room = data.room or offering.room
     for existing, existing_offering in existing_sessions:
         if existing.offering_id == offering.id:
@@ -339,7 +371,6 @@ def create_session(offering_id: int, data: SessionIn, user: User = manager, db: 
         else:
             continue
         raise HTTPException(status_code=409, detail=reason)
-    return _create(db, CourseSession(college_id=user.college_id, offering_id=offering.id, **data.model_dump()))
 
 
 @router.get("/reports/{report_type}.csv")
@@ -712,7 +743,14 @@ def ask_course_tutor(
         result = generate_tutor_answer(
             settings.OPENROUTER_API_KEY,
             settings.OPENROUTER_MODEL,
-            data.question.strip(),
+            (
+                "Previous conversation (context only):\n"
+                + "\n".join(f"{turn.role}: {turn.content}" for turn in data.history[-8:])
+                + "\n\nCurrent question: "
+                + data.question.strip()
+                if data.history
+                else data.question.strip()
+            ),
             retrieved,
         )
     except OpenAIError as error:
@@ -754,6 +792,7 @@ def list_offering_attendance(
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
     if offering.faculty_id != user.id:
         raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    _require_scheduled_attendance_day(db, offering, attended_on, user)
     rows = db.execute(
         select(Attendance.enrollment_id, Attendance.status).join(
             Enrollment, Attendance.enrollment_id == Enrollment.id,
@@ -815,6 +854,7 @@ def record_attendance(offering_id: int, data: AttendanceIn, user: User = Depends
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
     if offering.faculty_id != user.id:
         raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    _require_scheduled_attendance_day(db, offering, data.attended_on, user)
     enrollment = require_college_record(db.get(Enrollment, data.enrollment_id), user)
     if enrollment.status != "enrolled":
         raise HTTPException(status_code=422, detail="Student is not actively enrolled in this offering")
@@ -941,6 +981,7 @@ def record_attendance_batch(
     offering = require_college_record(db.get(CourseOffering, offering_id), user)
     if offering.faculty_id != user.id:
         raise HTTPException(status_code=403, detail="Offering is not assigned to you")
+    _require_scheduled_attendance_day(db, offering, data.attended_on, user)
 
     enrollment_ids = [mark.enrollment_id for mark in data.marks]
     enrollments = db.scalars(select(Enrollment).where(
@@ -1011,6 +1052,18 @@ def _offering_out(offering: CourseOffering, course: Course, term: AcademicTerm) 
             "faculty_id": offering.faculty_id, "section": offering.section, "room": offering.room,
             "capacity": offering.capacity, "course_code": course.code, "course_title": course.title,
             "term_name": term.name}
+
+
+def _require_scheduled_attendance_day(
+    db: Session, offering: CourseOffering, attended_on: date, user: User,
+) -> None:
+    session = db.scalar(select(CourseSession.id).where(
+        CourseSession.college_id == user.college_id,
+        CourseSession.offering_id == offering.id,
+        CourseSession.weekday == attended_on.isoweekday(),
+    ).limit(1))
+    if session is None:
+        raise HTTPException(status_code=422, detail="No class is scheduled for this date")
 
 
 def _require_material_access(db: Session, offering: CourseOffering, user: User) -> None:

@@ -28,6 +28,7 @@ class _AdminSessionsScreenState extends State<AdminSessionsScreen> {
   List _offerings = [];
   List _sessions = [];
   int? _offeringId;
+  int? _editingSessionId;
   int _weekday = 1;
   TimeOfDay _startsAt = const TimeOfDay(hour: 9, minute: 0);
   TimeOfDay _endsAt = const TimeOfDay(hour: 10, minute: 0);
@@ -125,14 +126,90 @@ class _AdminSessionsScreenState extends State<AdminSessionsScreen> {
       _error = null;
     });
     try {
-      await widget.api.post('/api/v1/offerings/$_offeringId/sessions', {
+      final body = {
         'weekday': _weekday,
         'starts_at': _apiTime(_startsAt),
         'ends_at': _apiTime(_endsAt),
         'room': _room.text.trim().isEmpty ? null : _room.text.trim(),
+      };
+      final wasEditing = _editingSessionId != null;
+      if (wasEditing) {
+        await widget.api.patch('/api/v1/sessions/$_editingSessionId', body);
+      } else {
+        await widget.api.post('/api/v1/offerings/$_offeringId/sessions', body);
+      }
+      setState(() {
+        _editingSessionId = null;
+        _weekday = 1;
+        _startsAt = const TimeOfDay(hour: 9, minute: 0);
+        _endsAt = const TimeOfDay(hour: 10, minute: 0);
+        _room.clear();
       });
       await _loadSessions(_offeringId!);
-      if (mounted) showSuccessSnackBar(context, 'Class session added');
+      if (mounted) {
+        showSuccessSnackBar(
+          context,
+          wasEditing ? 'Schedule updated' : 'Class session added',
+        );
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  void _editSession(Map row) {
+    TimeOfDay parseTime(String value) {
+      final parts = value.split(':').map(int.parse).toList();
+      return TimeOfDay(hour: parts[0], minute: parts[1]);
+    }
+
+    setState(() {
+      _editingSessionId = row['id'] as int;
+      _weekday = row['weekday'] as int;
+      _startsAt = parseTime(row['starts_at'] as String);
+      _endsAt = parseTime(row['ends_at'] as String);
+      _room.text = row['room']?.toString() ?? '';
+      _error = null;
+    });
+  }
+
+  Future<void> _deleteSession(Map row) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Remove scheduled class?'),
+        content: const Text(
+          'This removes the weekly session from the schedule.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.delete('/api/v1/sessions/${row['id']}');
+      if (_editingSessionId == row['id']) {
+        setState(() {
+          _editingSessionId = null;
+          _room.clear();
+        });
+      }
+      await _loadSessions(_offeringId!);
+      if (mounted) showSuccessSnackBar(context, 'Class session removed');
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
     } finally {
@@ -201,7 +278,11 @@ class _AdminSessionsScreenState extends State<AdminSessionsScreen> {
                         ? null
                         : (value) {
                             if (value == null) return;
-                            setState(() => _offeringId = value);
+                            setState(() {
+                              _offeringId = value;
+                              _editingSessionId = null;
+                              _room.clear();
+                            });
                             _loadSessions(value);
                           },
                   ),
@@ -262,8 +343,27 @@ class _AdminSessionsScreenState extends State<AdminSessionsScreen> {
                             child: CircularProgressIndicator(strokeWidth: 2),
                           )
                         : const Icon(Icons.save_outlined),
-                    label: Text(_saving ? 'Saving…' : 'Add session'),
+                    label: Text(
+                      _saving
+                          ? 'Saving…'
+                          : _editingSessionId == null
+                          ? 'Add session'
+                          : 'Save schedule',
+                    ),
                   ),
+                  if (_editingSessionId != null)
+                    TextButton(
+                      onPressed: _saving
+                          ? null
+                          : () => setState(() {
+                              _editingSessionId = null;
+                              _weekday = 1;
+                              _startsAt = const TimeOfDay(hour: 9, minute: 0);
+                              _endsAt = const TimeOfDay(hour: 10, minute: 0);
+                              _room.clear();
+                            }),
+                      child: const Text('Cancel editing'),
+                    ),
                   const SizedBox(height: AppSpacing.xl),
                   const SectionHeader('Scheduled sessions'),
                   const SizedBox(height: AppSpacing.sm),
@@ -285,6 +385,25 @@ class _AdminSessionsScreenState extends State<AdminSessionsScreen> {
                             '${_weekdays[row['weekday']]} · ${row['starts_at']}–${row['ends_at']}',
                           ),
                           subtitle: Text(row['room'] ?? 'Room not set'),
+                          trailing: Wrap(
+                            spacing: 0,
+                            children: [
+                              IconButton(
+                                tooltip: 'Edit or reschedule',
+                                onPressed: _saving
+                                    ? null
+                                    : () => _editSession(row),
+                                icon: const Icon(Icons.edit_outlined),
+                              ),
+                              IconButton(
+                                tooltip: 'Remove session',
+                                onPressed: _saving
+                                    ? null
+                                    : () => _deleteSession(row),
+                                icon: const Icon(Icons.delete_outline),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),

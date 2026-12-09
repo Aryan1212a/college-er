@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 
 import pytest
@@ -6,7 +6,7 @@ import pytest
 
 @pytest.fixture
 def faculty_records(records, test_database):
-    from app.models import Assessment, Attendance, Enrollment, Grade
+    from app.models import Assessment, Attendance, CourseSession, Enrollment, Grade
 
     with test_database() as db:
         enrollment = Enrollment(
@@ -36,7 +36,14 @@ def faculty_records(records, test_database):
             attended_on=date(2026, 11, 22),
             status="present",
         )
-        db.add_all([grade, attendance])
+        session = CourseSession(
+            college_id=records["college_a"].id,
+            offering_id=records["offering_a"].id,
+            weekday=7,
+            starts_at=time(9),
+            ends_at=time(10),
+        )
+        db.add_all([grade, attendance, session])
         db.commit()
         return {
             "enrollment_id": enrollment.id,
