@@ -113,6 +113,17 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
     if (mounted) await _loadCourses();
   }
 
+  void _openHomeModule(String title, String section) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: Text(title)),
+          body: _moduleList(title, section),
+        ),
+      ),
+    );
+  }
+
   Widget _moduleList(String title, String section) => RefreshIndicator(
     onRefresh: _refresh,
     child: Center(
@@ -126,6 +137,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
               title: title,
               subtitle: section == 'attendance'
                   ? 'Open a class scheduled for today to mark attendance.'
+                  : section == 'assessments'
+                  ? 'Create assessments and enter student marks in one place.'
                   : 'Select a course to manage ${title.toLowerCase()}.',
               icon: section == 'attendance'
                   ? Icons.fact_check_outlined
@@ -193,18 +206,12 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: _selectedTab == 4
+    body: _selectedTab == 3
         ? ProfileScreen(api: widget.api, showAppBar: false)
-        : _selectedTab == 6
-        ? _moduleList('Assignments', 'assignments')
-        : _selectedTab == 5
-        ? _moduleList('Learning Materials', 'materials')
         : _selectedTab == 1
         ? _moduleList('Attendance', 'attendance')
         : _selectedTab == 2
-        ? _moduleList('Assessments', 'assessments')
-        : _selectedTab == 3
-        ? _moduleList('Examination Marks', 'marks')
+        ? _moduleList('Assessments & Marks', 'assessments')
         : RefreshIndicator(
             onRefresh: _refresh,
             child: Center(
@@ -262,6 +269,29 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
                       },
                     ),
                     const SizedBox(height: 28),
+                    const SectionHeader('More tools'),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        ActionChip(
+                          avatar: const Icon(Icons.menu_book_outlined),
+                          label: const Text('Materials'),
+                          onPressed: () => _openHomeModule(
+                            'Learning Materials',
+                            'materials',
+                          ),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.upload_file_outlined),
+                          label: const Text('Assignments'),
+                          onPressed: () =>
+                              _openHomeModule('Assignments', 'assignments'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 28),
                     const SectionHeader('My course offerings'),
                     const SizedBox(height: 12),
                     if (_loading)
@@ -301,20 +331,8 @@ class _FacultyDashboardState extends State<FacultyDashboard> {
           label: 'Assessments',
         ),
         NavigationDestination(
-          icon: Icon(Icons.grading_outlined),
-          label: 'Exam Marks',
-        ),
-        NavigationDestination(
           icon: Icon(Icons.person_outline),
           label: 'Profile',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.menu_book_outlined),
-          label: 'Materials',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.upload_file_outlined),
-          label: 'Assignments',
         ),
       ],
     ),
@@ -1133,23 +1151,20 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
                         widget.section == 'marks') ...[
                       const SizedBox(height: 24),
                       SectionHeader(
-                        widget.section == 'marks'
-                            ? 'Examination marks'
-                            : 'Assessments',
+                        'Assessments & marks',
                         trailing: IconButton(
                           tooltip: 'Create assessment',
-                          onPressed: _saving || widget.section == 'marks'
-                              ? null
-                              : _createAssessment,
+                          onPressed: _saving ? null : _createAssessment,
                           icon: const Icon(Icons.add),
                         ),
                       ),
-                      if (widget.section == 'assessments') ...[
-                        if (_assessments.isEmpty)
-                          const EmptyState(
-                            message: 'No assessments yet. Use + to create one.',
-                            compact: true,
-                          ),
+                      if (_assessments.isEmpty)
+                        const EmptyState(
+                          message:
+                              'Create an assessment before entering marks.',
+                          compact: true,
+                        )
+                      else ...[
                         ..._assessments.map(
                           (assessment) => Card(
                             margin: const EdgeInsets.only(
@@ -1208,146 +1223,130 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
                           ),
                         ),
                       ],
-                      if (widget.section != 'assessments') ...[
-                        if (_assessments.isEmpty)
-                          const EmptyState(
-                            message:
-                                'Create an assessment before entering grades.',
-                            compact: true,
-                          )
-                        else ...[
-                          Card(
-                            child: Padding(
-                              padding: const EdgeInsets.all(AppSpacing.lg),
-                              child: Text(
-                                'Saved grades load for the selected assessment. '
-                                'Blank fields are not submitted; review edits before saving.',
-                                style: Theme.of(context).textTheme.bodyMedium
-                                    ?.copyWith(color: AppColors.muted),
+                      const SizedBox(height: AppSpacing.md),
+                      const SectionHeader('Enter student marks'),
+                      Card(
+                        child: Padding(
+                          padding: const EdgeInsets.all(AppSpacing.lg),
+                          child: Text(
+                            'Saved grades load for the selected assessment. '
+                            'Blank fields are not submitted; review edits before saving.',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(color: AppColors.muted),
+                          ),
+                        ),
+                      ),
+                      DropdownButtonFormField<int>(
+                        initialValue: _assessmentId,
+                        decoration: const InputDecoration(
+                          labelText: 'Assessment',
+                        ),
+                        items: _assessments
+                            .map(
+                              (row) => DropdownMenuItem<int>(
+                                value: row['id'] as int,
+                                child: Text(
+                                  '${row['title']} · max ${row['max_score']}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                            ),
-                          ),
-                          DropdownButtonFormField<int>(
-                            initialValue: _assessmentId,
-                            decoration: const InputDecoration(
-                              labelText: 'Assessment',
-                            ),
-                            items: _assessments
-                                .map(
-                                  (row) => DropdownMenuItem<int>(
-                                    value: row['id'] as int,
-                                    child: Text(
-                                      '${row['title']} · max ${row['max_score']}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                )
-                                .toList(),
-                            onChanged: _saving
-                                ? null
-                                : (value) async {
-                                    if (value == null) return;
-                                    setState(() {
-                                      _assessmentId = value;
-                                      _error = null;
-                                    });
-                                    await _loadGrades(value);
-                                  },
-                          ),
-                          if (_loadingGrades)
-                            const Padding(
-                              padding: EdgeInsets.all(AppSpacing.md),
-                              child: Center(child: CircularProgressIndicator()),
-                            ),
-                          ..._students.map((student) {
-                            final id = student['id'] as int;
-                            final assessmentId = _assessmentId;
-                            if (assessmentId == null) {
-                              return const SizedBox.shrink();
-                            }
-                            final controller = _scoreController(
-                              assessmentId,
-                              id,
-                            );
-                            final savedScore = _savedScores[assessmentId]?[id];
-                            final isDirty =
-                                _dirtyScores[assessmentId]?.contains(id) ??
-                                false;
-                            final stateLabel = isDirty
-                                ? 'Unsaved edit · saved score ${savedScore ?? 'none'}'
-                                : savedScore == null
-                                ? 'No saved grade'
-                                : 'Saved score $savedScore';
-                            return Card(
-                              child: Padding(
-                                padding: const EdgeInsets.all(AppSpacing.lg),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
+                            )
+                            .toList(),
+                        onChanged: _saving
+                            ? null
+                            : (value) async {
+                                if (value == null) return;
+                                setState(() {
+                                  _assessmentId = value;
+                                  _error = null;
+                                });
+                                await _loadGrades(value);
+                              },
+                      ),
+                      if (_loadingGrades)
+                        const Padding(
+                          padding: EdgeInsets.all(AppSpacing.md),
+                          child: Center(child: CircularProgressIndicator()),
+                        ),
+                      ..._students.map((student) {
+                        final id = student['id'] as int;
+                        final assessmentId = _assessmentId;
+                        if (assessmentId == null) {
+                          return const SizedBox.shrink();
+                        }
+                        final controller = _scoreController(assessmentId, id);
+                        final savedScore = _savedScores[assessmentId]?[id];
+                        final isDirty =
+                            _dirtyScores[assessmentId]?.contains(id) ?? false;
+                        final stateLabel = isDirty
+                            ? 'Unsaved edit · saved score ${savedScore ?? 'none'}'
+                            : savedScore == null
+                            ? 'No saved grade'
+                            : 'Saved score $savedScore';
+                        return Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(AppSpacing.lg),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  student['full_name']?.toString() ?? 'Student',
+                                  style: Theme.of(
+                                    context,
+                                  ).textTheme.titleMedium,
+                                ),
+                                const SizedBox(height: AppSpacing.md),
+                                Row(
                                   children: [
-                                    Text(
-                                      student['full_name']?.toString() ??
-                                          'Student',
-                                      style: Theme.of(
-                                        context,
-                                      ).textTheme.titleMedium,
-                                    ),
-                                    const SizedBox(height: AppSpacing.md),
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          child: TextField(
-                                            controller: controller,
-                                            enabled: !_saving,
-                                            keyboardType:
-                                                const TextInputType.numberWithOptions(
-                                                  decimal: true,
-                                                ),
-                                            decoration: InputDecoration(
-                                              labelText:
-                                                  'Score · max $_selectedMaxScore',
+                                    Expanded(
+                                      child: TextField(
+                                        controller: controller,
+                                        enabled: !_saving,
+                                        keyboardType:
+                                            const TextInputType.numberWithOptions(
+                                              decimal: true,
                                             ),
-                                            onChanged: (_) => setState(() {
-                                              _dirtyScores
-                                                  .putIfAbsent(
-                                                    assessmentId,
-                                                    () => {},
-                                                  )
-                                                  .add(id);
-                                              _error = null;
-                                            }),
-                                          ),
+                                        decoration: InputDecoration(
+                                          labelText:
+                                              'Score · max $_selectedMaxScore',
                                         ),
-                                        const SizedBox(width: AppSpacing.sm),
-                                        IconButton.filledTonal(
-                                          tooltip: 'Save grade',
-                                          onPressed:
-                                              _saving ||
-                                                  _loadingGrades ||
-                                                  _gradeLoadFailed ||
-                                                  !isDirty
-                                              ? null
-                                              : () => _saveGrade(id),
-                                          icon: const Icon(Icons.save_outlined),
-                                        ),
-                                      ],
+                                        onChanged: (_) => setState(() {
+                                          _dirtyScores
+                                              .putIfAbsent(
+                                                assessmentId,
+                                                () => {},
+                                              )
+                                              .add(id);
+                                          _error = null;
+                                        }),
+                                      ),
                                     ),
-                                    const SizedBox(height: AppSpacing.sm),
-                                    Text(
-                                      stateLabel,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodySmall
-                                          ?.copyWith(color: AppColors.muted),
+                                    const SizedBox(width: AppSpacing.sm),
+                                    IconButton.filledTonal(
+                                      tooltip: 'Save grade',
+                                      onPressed:
+                                          _saving ||
+                                              _loadingGrades ||
+                                              _gradeLoadFailed ||
+                                              !isDirty
+                                          ? null
+                                          : () => _saveGrade(id),
+                                      icon: const Icon(Icons.save_outlined),
                                     ),
                                   ],
                                 ),
-                              ),
-                            );
-                          }),
-                        ],
-                      ],
+                                const SizedBox(height: AppSpacing.sm),
+                                Text(
+                                  stateLabel,
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(color: AppColors.muted),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
                     ],
                   ],
                 ),

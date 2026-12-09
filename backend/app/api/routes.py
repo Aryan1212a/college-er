@@ -921,29 +921,33 @@ def ask_course_tutor(
     )
     try:
         if retrieved:
-            result = generate_tutor_answer(
-                settings.OPENROUTER_API_KEY,
-                settings.OPENROUTER_MODEL,
-                question,
-                retrieved,
-            )
-            by_id = {chunk["id"]: chunk for chunk in retrieved}
-            course_sources = [
-                by_id[source_id]
-                for source_id in dict.fromkeys(result["citation_ids"])
-                if source_id in by_id
-            ] if result["answerable"] else []
-            if result["answerable"] and course_sources:
-                return {
-                    "answer": result["answer"],
-                    "sources": [
-                        {"type": "course", "title": source["title"],
-                         "filename": source["filename"],
-                         "chunk": source["chunk_index"] + 1,
-                         "excerpt": source["content"]}
-                        for source in course_sources
-                    ],
-                }
+            try:
+                result = generate_tutor_answer(
+                    settings.OPENROUTER_API_KEY,
+                    settings.OPENROUTER_MODEL,
+                    question,
+                    retrieved,
+                )
+            except LearningOutputError as error:
+                logger.warning("OpenRouter course tutor returned unusable output; trying web search: %s", error)
+            else:
+                by_id = {chunk["id"]: chunk for chunk in retrieved}
+                course_sources = [
+                    by_id[source_id]
+                    for source_id in dict.fromkeys(result["citation_ids"])
+                    if source_id in by_id
+                ] if result["answerable"] else []
+                if result["answerable"] and course_sources:
+                    return {
+                        "answer": result["answer"],
+                        "sources": [
+                            {"type": "course", "title": source["title"],
+                             "filename": source["filename"],
+                             "chunk": source["chunk_index"] + 1,
+                             "excerpt": source["content"]}
+                            for source in course_sources
+                        ],
+                    }
 
         result = generate_tutor_answer(
             settings.OPENROUTER_API_KEY,
@@ -961,6 +965,7 @@ def ask_course_tutor(
         raise HTTPException(status_code=502, detail="The course tutor could not answer right now") from None
     except (LearningOutputError, ValueError) as error:
         details = error.errors(include_input=False) if hasattr(error, "errors") else type(error).__name__
+        details = str(error) if isinstance(error, LearningOutputError) else details
         logger.warning("OpenRouter tutor returned invalid structured output: %s", details)
         raise HTTPException(status_code=502, detail="The course tutor could not produce a cited answer") from None
 
