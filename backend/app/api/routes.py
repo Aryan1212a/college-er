@@ -20,13 +20,16 @@ from app.core.learning_tools import (
     MaterialTextError,
     extract_material_text,
     generate_learning_content,
+    generate_tutor_answer,
+    retrieve_relevant_chunks,
+    split_material_chunks,
 )
 from app.core.passwords import hash_password
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
 from app.models import (
     AcademicTerm, Assessment, Attendance, College, Course, CourseMaterial, CourseOffering, Department,
-    CourseSession, Enrollment, FeeInvoice, Grade, Notice, Program, ProgramEnrollment, User,
+    CourseSession, Enrollment, FeeInvoice, Grade, MaterialChunk, Notice, Program, ProgramEnrollment, User,
 )
 from app.schemas import (
     AssessmentIn, AttendanceBatchIn, AttendanceIn, CourseIn, CourseOut, DepartmentIn, DepartmentOut,
@@ -36,6 +39,7 @@ from app.schemas import (
     PasswordChangeIn, AdminPasswordResetIn,
     AttendanceQrCreateIn, AttendanceCheckInIn, AttendanceQrOut,
     LearningToolIn,
+    TutorQuestionIn,
     CollegeOut,
     FacultyAssignmentIn,
 )
@@ -649,6 +653,95 @@ def generate_material_learning_tool(
         logger.warning("OpenRouter returned invalid structured output: %s", details)
         raise HTTPException(status_code=502, detail="AI could not generate study material") from None
     return {"tool": data.tool, **result}
+
+
+@router.post("/offerings/{offering_id}/tutor")
+def ask_course_tutor(
+    offering_id: int,
+    data: TutorQuestionIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    offering = require_college_record(db.get(CourseOffering, offering_id), user)
+    _require_material_access(db, offering, user)
+    if not settings.OPENROUTER_API_KEY:
+        raise HTTPException(status_code=503, detail="Set OPENROUTER_API_KEY to use the course tutor")
+
+    materials = db.scalars(select(CourseMaterial).where(
+        CourseMaterial.college_id == user.college_id,
+        CourseMaterial.offering_id == offering.id,
+    ).order_by(CourseMaterial.id)).all()
+    if not materials:
+        raise HTTPException(status_code=404, detail="This course has no learning materials")
+
+    contexts = []
+    for material in materials:
+        chunks = db.scalars(select(MaterialChunk).where(
+            MaterialChunk.material_id == material.id,
+        ).order_by(MaterialChunk.chunk_index)).all()
+        if not chunks:
+            try:
+                source = extract_material_text(material.filename, material.content)
+            except MaterialTextError:
+                continue
+            db.add_all(
+                MaterialChunk(material_id=material.id, chunk_index=index, content=content)
+                for index, content in enumerate(split_material_chunks(source))
+            )
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+            chunks = db.scalars(select(MaterialChunk).where(
+                MaterialChunk.material_id == material.id,
+            ).order_by(MaterialChunk.chunk_index)).all()
+        contexts.extend({
+            "id": chunk.id,
+            "title": material.title,
+            "filename": material.filename,
+            "chunk_index": chunk.chunk_index,
+            "content": chunk.content,
+        } for chunk in chunks)
+
+    if not contexts:
+        raise HTTPException(status_code=422, detail="No course materials contain readable text")
+    retrieved = retrieve_relevant_chunks(data.question, contexts)
+    if not retrieved:
+        return {"answer": "I couldn't find relevant information in this course's materials. Try asking about a specific topic from the notes.", "sources": []}
+    try:
+        result = generate_tutor_answer(
+            settings.OPENROUTER_API_KEY,
+            settings.OPENROUTER_MODEL,
+            data.question.strip(),
+            retrieved,
+        )
+    except OpenAIError as error:
+        logger.warning(
+            "OpenRouter tutor request failed: status=%s request_id=%s",
+            getattr(error, "status_code", None),
+            getattr(error, "request_id", None),
+        )
+        raise HTTPException(status_code=502, detail="The course tutor could not answer right now") from None
+    except (LearningOutputError, ValueError) as error:
+        details = error.errors(include_input=False) if hasattr(error, "errors") else type(error).__name__
+        logger.warning("OpenRouter tutor returned invalid structured output: %s", details)
+        raise HTTPException(status_code=502, detail="The course tutor could not produce a cited answer") from None
+
+    by_id = {chunk["id"]: chunk for chunk in retrieved}
+    sources = (
+        [by_id[source_id] for source_id in dict.fromkeys(result["citation_ids"]) if source_id in by_id]
+        if result["answerable"] else []
+    )
+    if result["answerable"] and not sources:
+        return {"answer": "I couldn't produce a source-backed answer. Try asking a more specific question.", "sources": []}
+    return {
+        "answer": result["answer"],
+        "sources": [
+            {"title": source["title"], "filename": source["filename"],
+             "chunk": source["chunk_index"] + 1, "excerpt": source["content"]}
+            for source in sources
+        ],
+    }
 
 
 @router.get("/offerings/{offering_id}/attendance")

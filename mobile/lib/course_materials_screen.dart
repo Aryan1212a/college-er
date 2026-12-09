@@ -179,6 +179,14 @@ class _CourseMaterialsScreenState extends State<CourseMaterialsScreen> {
               icon: const Icon(Icons.upload_file_outlined),
               label: const Text('Upload material'),
             ),
+          if (!_loading && _materials.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () => _openTutor(),
+              icon: const Icon(Icons.forum_outlined),
+              label: const Text('Ask the course tutor'),
+            ),
+          ],
           if (_busy) const LinearProgressIndicator(),
           if (_error != null) ...[
             const SizedBox(height: 12),
@@ -246,6 +254,240 @@ class _CourseMaterialsScreenState extends State<CourseMaterialsScreen> {
       ),
     );
   }
+
+  Future<void> _openTutor() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CourseTutorScreen(
+          api: widget.api,
+          offeringId: widget.offeringId,
+          courseName: widget.courseName,
+        ),
+      ),
+    );
+  }
+}
+
+class CourseTutorScreen extends StatefulWidget {
+  const CourseTutorScreen({
+    super.key,
+    required this.api,
+    required this.offeringId,
+    required this.courseName,
+  });
+
+  final ApiClient api;
+  final int offeringId;
+  final String courseName;
+
+  @override
+  State<CourseTutorScreen> createState() => _CourseTutorScreenState();
+}
+
+class _CourseTutorScreenState extends State<CourseTutorScreen> {
+  final _question = TextEditingController();
+  final _scroll = ScrollController();
+  final List<Map<String, dynamic>> _messages = [];
+  bool _sending = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _question.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    final question = _question.text.trim();
+    if (_sending || question.length < 2) return;
+    _question.clear();
+    setState(() {
+      _sending = true;
+      _error = null;
+      _messages.add({'user': true, 'text': question});
+    });
+    try {
+      final result = await widget.api.post(
+        '/api/v1/offerings/${widget.offeringId}/tutor',
+        {'question': question},
+      );
+      if (mounted) {
+        setState(() => _messages.add(Map<String, dynamic>.from(result)));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_scroll.hasClients) {
+            _scroll.animateTo(
+              _scroll.position.maxScrollExtent,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOut,
+            );
+          }
+        });
+      }
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Course tutor')),
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Row(
+            children: [
+              const Icon(Icons.auto_awesome, color: AppColors.primaryLight),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '${widget.courseName} · answers cite course materials',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: _messages.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Text(
+                      'Ask a question about this course. The tutor searches your course materials and shows its sources.',
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodyLarge,
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  controller: _scroll,
+                  padding: const EdgeInsets.all(16),
+                  itemCount: _messages.length + (_sending ? 1 : 0),
+                  itemBuilder: (context, index) {
+                    if (_sending && index == _messages.length) {
+                      return const Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: EdgeInsets.all(14),
+                          child: CircularProgressIndicator(),
+                        ),
+                      );
+                    }
+                    final message = _messages[index];
+                    final isUser = message['user'] == true;
+                    return Align(
+                      alignment: isUser
+                          ? Alignment.centerRight
+                          : Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.sizeOf(context).width * .86,
+                        ),
+                        child: Card(
+                          color: isUser
+                              ? AppColors.primary.withValues(alpha: .22)
+                              : AppColors.surface,
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  message['text']?.toString() ??
+                                      message['answer']?.toString() ??
+                                      '',
+                                ),
+                                if (!isUser)
+                                  for (final item
+                                      in (message['sources'] as List? ??
+                                          const []))
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 10),
+                                      child: ExpansionTile(
+                                        tilePadding: EdgeInsets.zero,
+                                        childrenPadding: EdgeInsets.zero,
+                                        leading: const Icon(
+                                          Icons.menu_book_outlined,
+                                        ),
+                                        title: Text(
+                                          item['title']?.toString() ??
+                                              'Course source',
+                                        ),
+                                        subtitle: Text(
+                                          '${item['filename']} · chunk ${item['chunk']}',
+                                        ),
+                                        children: [
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 8,
+                                              ),
+                                              child: SelectableText(
+                                                item['excerpt']?.toString() ??
+                                                    '',
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        if (_error != null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              _error!,
+              style: const TextStyle(color: AppColors.error),
+            ),
+          ),
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _question,
+                    minLines: 1,
+                    maxLines: 4,
+                    maxLength: 1500,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                    decoration: const InputDecoration(
+                      hintText: 'Ask about your course…',
+                      counterText: '',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton.filled(
+                  onPressed: _sending ? null : _send,
+                  tooltip: 'Send question',
+                  icon: const Icon(Icons.send),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class MaterialLearningToolsScreen extends StatefulWidget {

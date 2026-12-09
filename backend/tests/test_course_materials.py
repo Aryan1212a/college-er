@@ -128,3 +128,53 @@ def test_enrolled_student_can_generate_study_aid_from_material(
         "summary": "Grounded summary",
         "key_points": ["Point"] * 5,
     }
+
+
+def test_course_tutor_retrieves_persists_and_cites_enrolled_course_material(
+    client, records, test_database, monkeypatch
+):
+    from app.api import routes
+    from app.models import MaterialChunk
+
+    enroll_student(records, test_database)
+    uploaded = client.post(
+        f"/api/v1/offerings/{records['offering_a'].id}/materials",
+        headers=auth(client, "faculty@a.example"),
+        data={"title": "Cell division"},
+        files={"file": ("biology.txt", b"Mitosis produces two genetically identical daughter cells.", "text/plain")},
+    )
+    monkeypatch.setattr(routes.settings, "OPENROUTER_API_KEY", "test-key")
+
+    def answer(_key, _model, question, contexts):
+        assert "mitosis" in question.casefold()
+        return {"answer": "Mitosis produces two daughter cells.", "answerable": True,
+                "citation_ids": [contexts[0]["id"], 999999]}
+
+    monkeypatch.setattr(routes, "generate_tutor_answer", answer)
+    response = client.post(
+        f"/api/v1/offerings/{records['offering_a'].id}/tutor",
+        headers=auth(client, "student@a.example"),
+        json={"question": "What does mitosis produce?"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["answer"] == "Mitosis produces two daughter cells."
+    assert response.json()["sources"][0]["title"] == "Cell division"
+    assert len(response.json()["sources"]) == 1
+    with test_database() as db:
+        assert db.query(MaterialChunk).count() == 1
+
+
+def test_course_tutor_rejects_students_without_course_enrollment(client, records, monkeypatch):
+    from app.api import routes
+
+    uploaded = upload(client, records, auth(client, "faculty@a.example"))
+    monkeypatch.setattr(routes.settings, "OPENROUTER_API_KEY", "test-key")
+    response = client.post(
+        f"/api/v1/offerings/{records['offering_a'].id}/tutor",
+        headers=auth(client, "student@a.example"),
+        json={"question": "What is in the lecture?"},
+    )
+
+    assert uploaded.status_code == 201
+    assert response.status_code == 403

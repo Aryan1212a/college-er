@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     APP_ENV: Literal["development", "test", "production"] = "development"
     APP_NAME: str = "College ERP"
     DATABASE_URL: str = "postgresql+psycopg://college:college@localhost:5432/college_erp"
+    DATABASE_URL_UNPOOLED: str = ""
     JWT_SECRET: str = "local-development-secret-change-before-deploy"
     ACCESS_TOKEN_MINUTES: int = 60
     COLLEGE_NAME: str = "Demo College"
@@ -40,6 +41,15 @@ class Settings(BaseSettings):
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_MODEL: str = "openrouter/free"
     CORS_ALLOWED_ORIGINS: str = "http://localhost,http://127.0.0.1,http://localhost:5000,http://127.0.0.1:5000"
+
+    @field_validator("DATABASE_URL", "DATABASE_URL_UNPOOLED", mode="before")
+    @classmethod
+    def use_psycopg_driver(cls, value: str | None) -> str | None:
+        if isinstance(value, str) and value.startswith("postgres://"):
+            return "postgresql+psycopg://" + value.removeprefix("postgres://")
+        if isinstance(value, str) and value.startswith("postgresql://"):
+            return "postgresql+psycopg://" + value.removeprefix("postgresql://")
+        return value
 
     @model_validator(mode="after")
     def validate_production_credentials(self):

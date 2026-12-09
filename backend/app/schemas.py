@@ -252,6 +252,10 @@ class LearningToolIn(BaseModel):
     tool: Literal["summary", "quiz", "flashcards"]
 
 
+class TutorQuestionIn(BaseModel):
+    question: str = Field(min_length=2, max_length=1500)
+
+
 class InvoiceIn(BaseModel):
     student_id: int
     term_id: int

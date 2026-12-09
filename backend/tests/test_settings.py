@@ -49,3 +49,14 @@ def test_production_accepts_explicit_non_placeholder_credentials():
     )
 
     assert settings.APP_ENV == "production"
+
+
+def test_neon_postgresql_url_uses_installed_psycopg_driver():
+    settings = Settings(
+        _env_file=None,
+        DATABASE_URL="postgresql://erp_user:strong-database-password@ep.example-pooler.neon.tech/college?sslmode=require",
+        DATABASE_URL_UNPOOLED="postgresql://erp_user:strong-database-password@ep.example.neon.tech/college?sslmode=require",
+    )
+
+    assert settings.DATABASE_URL.startswith("postgresql+psycopg://")
+    assert settings.DATABASE_URL_UNPOOLED.startswith("postgresql+psycopg://")

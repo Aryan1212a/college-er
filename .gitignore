@@ -10,3 +10,5 @@ build/
 .vscode/
 coverage/
 *.db
+.neon
+node_modules/
