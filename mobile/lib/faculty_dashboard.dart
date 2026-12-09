@@ -1000,9 +1000,7 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
                           ),
                         ),
                       ),
-                    if (widget.section != 'assessments' &&
-                        widget.section != 'marks' &&
-                        !_hasSessionToday)
+                    if (widget.section == 'attendance' && !_hasSessionToday)
                       const EmptyState(
                         message:
                             'Attendance is available only on a scheduled class day.',
