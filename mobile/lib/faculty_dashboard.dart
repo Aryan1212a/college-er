@@ -594,13 +594,9 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
     });
     try {
       final id = widget.offering['id'];
-      final attendanceDate = _dateKey(_attendanceDate);
       final values = await Future.wait([
         widget.api.get('/api/v1/offerings/$id/enrollments'),
         widget.api.get('/api/v1/offerings/$id/assessments'),
-        widget.api.get(
-          '/api/v1/offerings/$id/attendance?attended_on=$attendanceDate',
-        ),
         widget.api.get('/api/v1/offerings/$id/sessions'),
       ]);
       if (!mounted) return;
@@ -608,9 +604,21 @@ class _FacultyOfferingScreenState extends State<FacultyOfferingScreen> {
           .where((row) => row['status'] == 'enrolled')
           .toList();
       _assessments = values[1] as List;
-      _sessions = values[3] as List;
+      _sessions = values[2] as List;
+      final shouldLoadAttendance =
+          (widget.section == 'attendance' || widget.section == 'all') &&
+          _sessions.any(
+            (session) => session['weekday'] == DateTime.now().weekday,
+          );
+      final attendanceRows = shouldLoadAttendance
+          ? await widget.api.get(
+                  '/api/v1/offerings/$id/attendance?attended_on=${_dateKey(_attendanceDate)}',
+                )
+                as List
+          : <dynamic>[];
+      if (!mounted) return;
       final savedAttendance = {
-        for (final row in values[2] as List)
+        for (final row in attendanceRows)
           row['enrollment_id'] as int: row['status'] as String,
       };
       _assessmentId = _assessments.any((row) => row['id'] == _assessmentId)
